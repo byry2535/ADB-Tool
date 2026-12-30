@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>ADB Tool</title>
+  <link rel="icon" type="image/png" href="assets/favicon.png" />
+  <meta name="description" content="A minimal Windows utility for managing Android devices over USB or Wi-Fi with ADB." />
+  <script>
+    try {
+      var t = localStorage.getItem("adb_tool_site_theme");
+      if (t !== "light" && t !== "dark") t = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+      document.documentElement.dataset.theme = t;
+    } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#">
+        <img src="assets/adbtool.webp" data-dark="assets/adbtool.webp" data-light="assets/adbtool.webp" alt="ADB Tool" class="brand-icon" />
+        <span class="brand-name">ADB Tool</span>
+      </a>
+      <nav class="topbar-actions">
+        <button id="menu-toggle" class="menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="menu">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+          </svg>
+        </button>
+        <div id="menu" class="menu">
+          <div class="nav-links">
+            <a href="#home">Home</a>
+            <a href="#about">About</a>
+            <a href="#features">Features</a>
+            <a href="#previews">Previews</a>
+            <a href="#news">News</a>
+          </div>
+        </div>
+        <a class="theme-btn github-btn" href="https://github.com/byry2535/ADB-Tool" target="_blank" rel="noopener noreferrer" aria-label="GitHub" title="GitHub">
+          <img src="https://cdn.simpleicons.org/github/9aa0ab" data-dark="https://cdn.simpleicons.org/github/9aa0ab" data-light="https://cdn.simpleicons.org/github/5c6270" width="20" height="20" alt="" />
+        </a>
+        <button id="theme-toggle" class="theme-btn" type="button">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <mask id="moon-cut">
+              <rect width="24" height="24" fill="white" />
+              <circle class="cut" cx="17" cy="7" r="8" fill="black" />
+            </mask>
+            <circle class="orb" cx="12" cy="12" r="5" fill="currentColor" mask="url(#moon-cut)" />
+            <path class="rays" d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+          </svg>
+        </button>
+        <a class="btn btn-primary btn-small download" href="https://github.com/byry2535/ADB-Tool/releases" target="_blank" rel="noopener noreferrer">Download</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="home" class="hero">
+      <img src="assets/adbtool.webp" data-dark="assets/adbtool.webp" data-light="assets/adbtool.webp" alt="ADB Tool Logo" class="hero-icon" />
+      <h1>ADB Tool</h1>
+      <p class="subtitle">
+        A modern desktop utility built with Python, Flet, and Android Debug Bridge (ADB) for inspecting, controlling, and managing Android devices over USB or Wireless debugging.
+      </p>
+
+      <div class="cta-row">
+        <a class="btn btn-primary download" href="https://github.com/byry2535/ADB-Tool/releases" target="_blank" rel="noopener noreferrer">Download for Windows 10/11</a>
+        <a
+          class="btn btn-outlined"
+          href="https://github.com/byry2535/ADB-Tool"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          View Repository
+        </a>
+      </div>
+
+      <p id="release-info" class="meta" hidden></p>
+    </section>
+
+    <section id="about" class="about">
+      <h2>About this app</h2>
+      <p>ADB Tool puts Android Debug Bridge tasks in one simple app, so you can manage your phone from your PC without memorizing commands.</p>
+      <ul class="facts">
+        <li>Windows 10 / 11</li>
+        <li>Portable bundle</li>
+        <li>ADB included</li>
+      </ul>
+    </section>
+
+    <section id="features" class="features">
+      <h2>Features</h2>
+      <p class="intro">Everything you need to check, control and manage your Android device.</p>
+      <div class="feature-list">
+        <div class="feature">
+          <h3>Connection Manager</h3>
+          <p>Connect over USB Debugging or pair and connect via Wireless Debugging.</p>
+        </div>
+        <div class="feature">
+          <h3>Dashboard</h3>
+          <p>View battery health, charging source, storage, RAM, display specs, CPU/GPU, and OS telemetry at a glance.</p>
+        </div>
+        <div class="feature">
+          <h3>Tools</h3>
+          <p>Browse and manage app packages, tweak animation scales, override resolution/DPI, and stream live logcat.</p>
+        </div>
+        <div class="feature">
+          <h3>Control Center</h3>
+          <p>Quick toggles for Wi-Fi, Bluetooth, grayscale, vibration, brightness, volume, and media/power shortcuts.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="previews" class="previews">
+      <h2>Previews</h2>
+      <p class="intro">Take a quick look at the app before you download it.</p>
+      <div class="preview-tabs" role="tablist">
+        <button class="tab active" role="tab" aria-selected="true" data-dark="assets/wired-dark.webp" data-light="assets/wired-light.webp" data-alt="Wired Connection preview">Wired</button>
+        <button class="tab" role="tab" aria-selected="false" data-dark="assets/wireless-dark.webp" data-light="assets/wireless-light.webp" data-alt="Wireless Debugging preview">Wireless</button>
+        <button class="tab" role="tab" aria-selected="false" data-dark="assets/dashboard-dark.webp" data-light="assets/dashboard-light.webp" data-alt="Dashboard preview">Dashboard</button>
+        <button class="tab" role="tab" aria-selected="false" data-dark="assets/tools-dark.webp" data-light="assets/tools-light.webp" data-alt="Tools preview">Tools</button>
+        <button class="tab" role="tab" aria-selected="false" data-dark="assets/control-dark.webp" data-light="assets/control-light.webp" data-alt="Control Center preview">Control Center</button>
+      </div>
+      <div class="preview-frame">
+        <button id="zoom" type="button" aria-label="Enlarge preview">
+          <img id="preview-image" loading="lazy" decoding="async" data-dark="assets/wired-dark.webp" data-light="assets/wired-light.webp" alt="Wired Connection preview" />
+        </button>
+      </div>
+    </section>
+
+    <section id="news" class="news">
+      <h2>News</h2>
+      <p class="intro">See what’s new in every ADB Tool release.</p>
+      <div id="news-list">
+        <p class="news-status">Patch notes are on the <a href="https://github.com/byry2535/ADB-Tool/releases" target="_blank" rel="noopener noreferrer">releases page</a>.</p>
+      </div>
+    </section>
+  </main>
+
+    <footer class="footer">
+    <p class="container">ADB Tool · by Byry</p>
+  </footer>
+
+  <dialog id="lightbox" aria-label="Enlarged preview">
+    <form method="dialog">
+      <button class="close" aria-label="Close preview">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+        </svg>
+      </button>
+      <button class="full" aria-label="Close preview"><img alt="" /></button>
+    </form>
+  </dialog>
+
+  <script src="script.js"></script>
+</body>
+</html>
