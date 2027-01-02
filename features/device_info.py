@@ -1,45 +1,9 @@
 import re
 from connection.adb import run_adb
 
-SEPARATOR = "@@@"
+SEP = "@@@DEVICE_INFO_SEP@@@"
 
-COMMANDS = [
-    "getprop ro.product.manufacturer",
-    "getprop ro.product.marketname",
-    "getprop ro.config.marketing_name",
-    "getprop ro.product.model",
-    "getprop ro.build.version.release",
-    "dumpsys battery",
-    "wm size",
-    "wm density",
-    "dumpsys display",
-    "getprop ro.build.version.security_patch",
-    "getprop ro.soc.manufacturer",
-    "getprop ro.soc.model",
-    "getprop ro.board.platform",
-    "grep -m1 Hardware /proc/cpuinfo",
-    "dumpsys SurfaceFlinger | grep -m1 'GLES:'",
-    "grep -m1 MemTotal /proc/meminfo",
-    "df /data | tail -n 1",
-    "getprop ro.build.version.sdk",
-    "cat /proc/uptime",
-    "getprop ro.boot.vbmeta.device_state",
-    "getprop ro.boot.flash.locked",
-    "getprop ro.boot.verifiedbootstate",
-    "uname -r",
-    "which su",
-    "id -u",
-    "getprop ro.product.cpu.abi",
-    "getprop ro.build.display.id",
-    "getenforce",
-    "cat /sys/devices/system/cpu/present",
-    "dumpsys power",
-]
-
-RAM_SIZES = (1, 2, 3, 4, 6, 8, 10, 12, 16, 18, 24, 32)
-STORAGE_SIZES = (16, 32, 64, 128, 256, 512, 1024, 2048)
-
-HEALTH_MAP = {
+BATTERY_HEALTH = {
     "1": "Unknown",
     "2": "Good",
     "3": "Overheat",
@@ -49,195 +13,339 @@ HEALTH_MAP = {
     "7": "Cold",
 }
 
-def get_device_info(device):
-    script = f"; echo {SEPARATOR}; ".join(COMMANDS)
-    output = run_adb("shell", script, device=device)
+def _adb(device, cmd, timeout=15):
+    try:
+        return run_adb("shell", cmd, device=device, timeout=timeout) or ""
+    except TypeError:
+        return run_adb("shell", cmd, device=device) or ""
+    except Exception:
+        return ""
 
-    parts = [part.strip() for part in output.split(SEPARATOR)]
-    parts += [""] * (len(COMMANDS) - len(parts))
-    (
-        maker, marketname, marketing, model, release, battery, size, density, display,
-        patch, soc_maker, soc_model, platform, cpuinfo, gpu, memory, storage,
-        sdk, uptime, vbmeta, flash_locked, verified_boot,
-        kernel_release, which_su, uid,
-        abi, build_id, selinux_raw, cpu_present, power_dump,
-    ) = parts[:len(COMMANDS)]
+
+def _fmt_bytes(kb):
+    val = float(kb) * 1024.0
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return "Unknown"
+
+
+def _parse_kv(text):
+    data = {}
+    for line in text.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            data[k.strip()] = v.strip()
+    return data
+
+
+def _parse_wm_pair(text, prefix):
+    current = ""
+    override = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith(f"Physical {prefix}:"):
+            current = line.split(":", 1)[1].strip()
+        elif line.startswith(f"Override {prefix}:"):
+            override = line.split(":", 1)[1].strip()
+    return current or "Unknown", override or "None"
+
+
+def _parse_storage(df_out):
+    fallback = None
+    for line in df_out.splitlines():
+        cols = line.split()
+        if len(cols) < 6 or cols[0].startswith("Filesystem"):
+            continue
+        try:
+            total_k, used_k, avail_k = float(cols[1]), float(cols[2]), float(cols[3])
+        except ValueError:
+            continue
+        parsed = (_fmt_bytes(total_k), _fmt_bytes(used_k), _fmt_bytes(avail_k))
+        mount = cols[-1]
+        if mount in ("/data", "/sdcard", "/storage/emulated", "/storage/emulated/0", "/data/media"):
+            return parsed
+        if fallback is None:
+            fallback = parsed
+    return fallback or ("Unknown", "Unknown", "Unknown")
+
+
+def _parse_ram(meminfo_out):
+    mem = {}
+    for line in meminfo_out.splitlines():
+        m = re.match(r"^(\w+):\s+(\d+)\s+kB", line)
+        if m:
+            mem[m.group(1)] = int(m.group(2))
+    total = mem.get("MemTotal")
+    avail = mem.get("MemAvailable")
+    if total and avail is not None:
+        used = max(0, total - avail)
+        return _fmt_bytes(total), _fmt_bytes(used), _fmt_bytes(avail)
+    return ("Unknown", "Unknown", "Unknown")
+
+
+def _parse_uptime(proc_uptime):
+    try:
+        secs = int(float(proc_uptime.strip().split()[0]))
+        days, rem = divmod(secs, 86400)
+        hours, rem = divmod(rem, 3600)
+        mins, _ = divmod(rem, 60)
+        if days:
+            return f"{days}d {hours}h {mins}m"
+        return f"{hours}h {mins}m"
+    except Exception:
+        return "Unknown"
+
+
+def get_device_info(device, summary_only=False):
+    if summary_only:
+        summary_cmds = [
+            "ro.product.manufacturer",
+            "ro.product.brand",
+            "ro.product.marketname",
+            "ro.config.marketing_name",
+            "ro.product.model",
+            "ro.build.version.release",
+        ]
+        summary_script = "; ".join(f'echo "{p}=$(getprop {p})"' for p in summary_cmds)
+        out = _adb(
+            device,
+            f'{summary_script}; echo "dev_name=$(settings get global device_name)"',
+            timeout=6,
+        )
+        props = {}
+        dev_name = ""
+        for line in out.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                k, v = k.strip(), v.strip()
+                if k == "dev_name":
+                    dev_name = v
+                else:
+                    props[k] = v
+
+        maker = props.get("ro.product.manufacturer", "")
+        brand = props.get("ro.product.brand", "")
+        marketname = props.get("ro.product.marketname", "")
+        marketing = props.get("ro.config.marketing_name", "")
+        model = props.get("ro.product.model", "")
+        release = props.get("ro.build.version.release", "")
+
+        model_name = marketname or marketing or model
+        if not model_name:
+            fallback_name = "Unknown device"
+        elif maker and not model_name.lower().startswith(maker.lower()):
+            fallback_name = f"{maker.title()} {model_name}"
+        else:
+            fallback_name = model_name
+
+        clean_custom = "" if dev_name in ("", "null") else dev_name
+        return {
+            "name": clean_custom or fallback_name,
+            "model_name": fallback_name,
+            "brand": brand.title() if brand else (maker.title() if maker else "Unknown"),
+            "model": model or "Unknown",
+            "android": release or "Unknown",
+        }
+
+    props_cmds = [
+        "ro.product.manufacturer",
+        "ro.product.brand",
+        "ro.product.marketname",
+        "ro.config.marketing_name",
+        "ro.product.model",
+        "ro.product.board",
+        "ro.board.platform",
+        "ro.hardware",
+        "ro.build.version.release",
+        "ro.build.version.sdk",
+        "ro.build.display.id",
+        "ro.build.version.security_patch",
+        "ro.product.vendor.manufacturer",
+        "ro.bootloader",
+        "ro.treble.enabled",
+        "ro.build.ab_update",
+        "gsm.sim.operator.alpha",
+        "persist.radio.multisim.config",
+        "gsm.network.type",
+    ]
+    prop_script = "; ".join(f'echo "{p}=$(getprop {p})"' for p in props_cmds)
+
+    bundle = _adb(
+        device,
+        f"{prop_script}; "
+        f'echo "{SEP}SETTINGS"; '
+        'echo "dev_name=$(settings get global device_name)"; '
+        'echo "adb_usb=$(settings get global adb_enabled)"; '
+        'echo "adb_wifi=$(settings get global adb_wifi_enabled)"; '
+        'echo "boot_count=$(settings get global boot_count)"; '
+        f'echo "{SEP}SELINUX"; getenforce 2>/dev/null || true; '
+        f'echo "{SEP}UPTIME"; cat /proc/uptime 2>/dev/null || true; '
+        f'echo "{SEP}CPUINFO"; grep -m1 -E "Hardware|model name" /proc/cpuinfo 2>/dev/null || true; nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || true; '
+        f'echo "{SEP}MEMINFO"; head -n 5 /proc/meminfo 2>/dev/null || true; '
+        f'echo "{SEP}DF"; df -k /data /storage/emulated 2>/dev/null || true; '
+        f'echo "{SEP}WM_SIZE"; wm size 2>/dev/null || true; '
+        f'echo "{SEP}WM_DENSITY"; wm density 2>/dev/null || true; '
+        f'echo "{SEP}DISPLAY"; dumpsys display 2>/dev/null | grep -E "mRefreshRate=|renderFrameRate=|fps=|mCurrentOrientation=" | head -n 12; '
+        f'echo "{SEP}GPU"; dumpsys SurfaceFlinger 2>/dev/null | grep -iE "GLES:" | head -n 4; '
+        f'echo "{SEP}WIFI"; dumpsys wifi 2>/dev/null | grep -m1 -E "Wi-Fi is |mWifiState=" || true; '
+        f'echo "{SEP}BATTERY"; dumpsys battery 2>/dev/null || true',
+    )
+
+    sections = {}
+    current_key = "PROPS"
+    chunks = []
+    for line in bundle.splitlines():
+        if line.startswith(SEP):
+            sections[current_key] = "\n".join(chunks)
+            current_key = line.removeprefix(SEP).strip()
+            chunks = []
+        else:
+            chunks.append(line)
+    sections[current_key] = "\n".join(chunks)
+
+    props = {}
+    for line in sections.get("PROPS", "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip()
+
+    kv_settings = {}
+    for line in sections.get("SETTINGS", "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            kv_settings[k.strip()] = v.strip()
+
+    maker = props.get("ro.product.manufacturer", "")
+    brand = props.get("ro.product.brand", "")
+    marketname = props.get("ro.product.marketname", "")
+    marketing = props.get("ro.config.marketing_name", "")
+    model = props.get("ro.product.model", "")
+    release = props.get("ro.build.version.release", "")
 
     model_name = marketname or marketing or model
     if not model_name:
-        name = "Unknown device"
+        fallback_name = "Unknown device"
     elif maker and not model_name.lower().startswith(maker.lower()):
-        name = f"{maker.title()} {model_name}"
+        fallback_name = f"{maker.title()} {model_name}"
     else:
-        name = model_name
+        fallback_name = model_name
 
-    level = re.search(r"level:\s*(\d+)", battery)
-    status = re.search(r"status:\s*(\d+)", battery)
-    temperature = re.search(r"temperature:\s*(-?\d+)", battery)
-    health_match = re.search(r"health:\s*(\d+)", battery)
-    voltage_match = re.search(r"voltage:\s*(\d+)", battery)
+    custom_name = kv_settings.get("dev_name", "")
+    clean_custom = "" if custom_name in ("", "null") else custom_name
 
-    voltage = None
-    if voltage_match and int(voltage_match.group(1)) > 0:
-        voltage = f"{int(voltage_match.group(1)) / 1000:.2f} V"
+    cpu_lines = [l.strip() for l in sections.get("CPUINFO", "").splitlines() if l.strip()]
+    cpu_cores = cpu_lines[-1] if cpu_lines else "Unknown"
+    cpu_raw = cpu_lines[0] if len(cpu_lines) > 1 else ""
+    cpu_soc = (
+        props.get("ro.board.platform")
+        or props.get("ro.hardware")
+        or (cpu_raw.split(":", 1)[1].strip() if ":" in cpu_raw else "Unknown")
+    )
 
-    sources = []
-    if re.search(r"AC powered:\s*true", battery, re.I):
-        sources.append("AC")
-    if re.search(r"USB powered:\s*true", battery, re.I):
-        sources.append("USB")
-    if re.search(r"Wireless powered:\s*true", battery, re.I):
-        sources.append("Wireless")
+    gpu_text = sections.get("GPU", "")
+    gles_match = re.search(r"GLES:\s*([^,\n]+),\s*([^\n]+)", gpu_text)
+    gpu_name = gles_match.group(2).strip() if gles_match else "Unknown"
 
-    size_match = re.search(r"Override size:\s*(\d+x\d+)", size) or re.search(r"Physical size:\s*(\d+x\d+)", size)
-    density_match = re.search(r"Override density:\s*(\d+)", density) or re.search(r"Physical density:\s*(\d+)", density)
+    storage_total, storage_used, storage_avail = _parse_storage(sections.get("DF", ""))
+    ram_total, ram_used, ram_avail = _parse_ram(sections.get("MEMINFO", ""))
 
-    kernel, kernel_full = parse_kernel(kernel_release)
-    ram, ram_exact = parse_ram(memory)
-    storage_size, storage_exact = parse_storage(storage)
-    selinux = selinux_raw if selinux_raw in ("Enforcing", "Permissive", "Disabled") else None
+    res_cur, res_ovr = _parse_wm_pair(sections.get("WM_SIZE", ""), "size")
+    dpi_cur, dpi_ovr = _parse_wm_pair(sections.get("WM_DENSITY", ""), "density")
+
+    disp_text = sections.get("DISPLAY", "")
+    fps_match = re.search(r"(?:mRefreshRate|renderFrameRate|fps)=([0-9.]+)", disp_text)
+    refresh_rate = f"{float(fps_match.group(1)):.0f} Hz" if fps_match else "Unknown"
+
+    ori_match = re.search(r"mCurrentOrientation=(\d+)", disp_text)
+    ori_map = {"0": "Portrait", "1": "Landscape", "2": "Reverse Portrait", "3": "Reverse Landscape"}
+    orientation = ori_map.get(ori_match.group(1), "Unknown") if ori_match else "Unknown"
+
+    wifi_text = sections.get("WIFI", "")
+    if "Wi-Fi is enabled" in wifi_text or "ENABLED" in wifi_text:
+        wifi_state = "Enabled"
+    elif "Wi-Fi is disabled" in wifi_text or "DISABLED" in wifi_text:
+        wifi_state = "Disabled"
+    else:
+        wifi_state = "Unknown"
+
+    multisim = (props.get("persist.radio.multisim.config") or "").lower()
+    if multisim in ("dsds", "dsda", "tsts"):
+        sim_support = f"Dual/Multi ({multisim.upper()})"
+    elif multisim == "ssss" or props.get("gsm.sim.operator.alpha"):
+        sim_support = "Single SIM"
+    else:
+        sim_support = "Unknown"
+
+    bat = _parse_kv(sections.get("BATTERY", ""))
+    is_charging = "Yes" if bat.get("status") == "2" or bat.get("AC powered") == "true" or bat.get("USB powered") == "true" else "No"
+    temp_raw = bat.get("temperature", "")
+    bat_temp = f"{int(temp_raw) / 10:.1f} °C" if temp_raw.lstrip("-").isdigit() else "Unknown"
+
+    adb_wifi = kv_settings.get("adb_wifi", "")
+    wireless_dbg = "Enabled" if adb_wifi == "1" else ("Disabled" if adb_wifi == "0" else "Unsupported / Off")
 
     return {
-        "name": name,
+        "name": clean_custom or fallback_name,
+        "model_name": fallback_name,
+        "brand": brand.title() if brand else (maker.title() if maker else "Unknown"),
         "android": release or "Unknown",
-        "battery": f"{level.group(1)}%" if level else "Unknown",
-        "charging": bool(status and status.group(1) == "2"),
-        "charging_text": parse_charging(status.group(1) if status else ""),
-        "battery_health": HEALTH_MAP.get(health_match.group(1)) if health_match else None,
-        "voltage": voltage,
-        "charge_source": " + ".join(sources) if sources else None,
-        "screen_state": parse_screen_state(power_dump),
-        "resolution": size_match.group(1) if size_match else "Unknown",
-        "density": f"{density_match.group(1)} dpi" if density_match else "Unknown",
-        "refresh": parse_refresh_rate(display),
-        "chipset": parse_chipset(soc_maker, soc_model, cpuinfo, platform),
-        "gpu": parse_gpu(gpu) or "Unknown",
-        "abi": abi or None,
-        "cores": parse_cpu_cores(cpu_present),
-        "storage": storage_size,
-        "storage_exact": storage_exact,
-        "ram": ram,
-        "ram_exact": ram_exact,
-        "patch": patch or "Unknown",
-        "build_id": build_id or None,
-        "selinux": selinux,
-        "api": sdk or "Unknown",
-        "bootloader": parse_bootloader(vbmeta, flash_locked, verified_boot) or "Unknown",
-        "uptime": parse_uptime(uptime) or "Unknown",
-        "temperature": f"{int(temperature.group(1)) / 10:.1f} °C" if temperature else "Unknown",
-        "kernel": kernel,
-        "kernel_full": kernel_full,
-        "root": parse_root(which_su, uid),
+        "os_build": {
+            "android_version": release or "Unknown",
+            "api_level": props.get("ro.build.version.sdk") or "Unknown",
+            "build_number": props.get("ro.build.display.id") or "Unknown",
+            "security_patch": props.get("ro.build.version.security_patch") or "Unknown",
+            "vendor": props.get("ro.product.vendor.manufacturer") or "Unknown",
+            "bootloader": props.get("ro.bootloader") or "Unknown",
+            "boot_count": kv_settings.get("boot_count") or "Unknown",
+            "uptime": _parse_uptime(sections.get("UPTIME", "")),
+            "usb_debugging": "Enabled" if kv_settings.get("adb_usb") == "1" else "Disabled",
+            "wireless_debugging": wireless_dbg,
+            "selinux": (sections.get("SELINUX", "").strip() or "Unknown"),
+            "treble": props.get("ro.treble.enabled") or "Unknown",
+            "seamless_update": props.get("ro.build.ab_update") or "Unknown",
+        },
+        "hardware": {
+            "brand": brand.title() if brand else "Unknown",
+            "manufacturer": maker.title() if maker else "Unknown",
+            "model": model or "Unknown",
+            "board": props.get("ro.product.board") or "Unknown",
+            "architecture": props.get("ro.product.cpu.abilist") or "Unknown",
+        },
+        "chipset": {
+            "cpu": cpu_soc or "Unknown",
+            "cpu_cores": cpu_cores,
+            "gpu_name": gpu_name,
+        },
+        "storage": {
+            "total": storage_total,
+            "used": storage_used,
+            "available": storage_avail,
+        },
+        "memory": {
+            "total": ram_total,
+            "used": ram_used,
+            "available": ram_avail,
+        },
+        "display": {
+            "resolution_current": res_cur,
+            "resolution_override": res_ovr,
+            "density_current": dpi_cur,
+            "density_override": dpi_ovr,
+            "refresh_rate": refresh_rate,
+            "orientation": orientation,
+        },
+        "connectivity": {
+            "wifi_state": wifi_state,
+            "sim_carrier": props.get("gsm.sim.operator.alpha") or "None / Unknown",
+            "sim_support": sim_support,
+            "mobile_network": props.get("gsm.network.type") or "Unknown",
+        },
+        "battery": {
+            "health": BATTERY_HEALTH.get(bat.get("health", ""), "Unknown"),
+            "is_charging": is_charging,
+            "technology": bat.get("technology") or "Unknown",
+            "temp": bat_temp,
+        },
     }
-
-def parse_screen_state(power_dump):
-    match = re.search(r"mWakefulness=(\w+)", power_dump)
-    if match and match.group(1) in ("Awake", "Asleep"):
-        return match.group(1)
-    return None
-
-def parse_cpu_cores(present):
-    if not present:
-        return None
-    match = re.search(r"(\d+)-(\d+)", present)
-    if match:
-        start, end = int(match.group(1)), int(match.group(2))
-        if end >= start:
-            return str(end - start + 1)
-    return None
-
-def parse_kernel(release):
-    if not release:
-        return "Unknown", None
-
-    version = release.split("-", 1)[0]
-    return version, release if release != version else None
-
-def parse_root(which_su, uid):
-    if uid == "0" or which_su.endswith("/su"):
-        return "Yes"
-    if uid.isdigit():
-        return "No"
-    return "Unknown"
-
-def parse_charging(status):
-    if status == "2":
-        return "Yes"
-    if status == "5":
-        return "Full"
-    return "No"
-
-def parse_chipset(soc_maker, soc_model, cpuinfo, platform):
-    model = soc_model or cpuinfo.split(":", 1)[-1].strip() or platform
-
-    if not model:
-        return "Unknown"
-    if soc_maker and not model.lower().startswith(soc_maker.lower()):
-        return f"{soc_maker} {model}"
-
-    return model
-
-def parse_gpu(line):
-    match = re.search(r"GLES:\s*([^,]+),\s*([^,]+)", line)
-    return match.group(2).strip() if match else None
-
-def round_up(value, sizes):
-    return next((size for size in sizes if size >= value), round(value))
-
-def parse_ram(line):
-    match = re.search(r"MemTotal:\s*(\d+)", line)
-    if not match:
-        return "Unknown", None
-
-    gib = int(match.group(1)) / 1024 / 1024
-    return f"{round_up(gib, RAM_SIZES)} GB", f"{gib:.2f} GB usable"
-
-def parse_storage(line):
-    parts = line.split()
-    if len(parts) < 2 or not parts[1].isdigit():
-        return "Unknown", None
-
-    total = int(parts[1]) * 1024 / 1_000_000_000
-    return f"{round_up(total, STORAGE_SIZES)} GB", f"{total:.1f} GB usable"
-
-def parse_uptime(text):
-    match = re.match(r"(\d+)", text)
-    if not match:
-        return None
-
-    days, rest = divmod(int(match.group(1)), 86400)
-    hours, rest = divmod(rest, 3600)
-    minutes = rest // 60
-
-    if days:
-        return f"{days}d {hours}h"
-    if hours:
-        return f"{hours}h {minutes}m"
-    return f"{minutes}m"
-
-def parse_bootloader(vbmeta, flash_locked, verified_boot):
-    if vbmeta in ("locked", "unlocked"):
-        return vbmeta.title()
-    if flash_locked in ("0", "1"):
-        return "Locked" if flash_locked == "1" else "Unlocked"
-    if verified_boot in ("green", "yellow"):
-        return "Locked"
-    if verified_boot == "orange":
-        return "Unlocked"
-    return None
-
-def parse_refresh_rate(display):
-    mode = re.search(r"modeId\s+(\d+)", display) or re.search(r"mActiveModeId=(\d+)", display)
-    fps = None
-
-    if mode:
-        match = re.search(rf"\{{id={mode.group(1)},[^}}]*?fps=([\d.]+)", display)
-        if match:
-            fps = match.group(1)
-
-    if fps is None:
-        match = re.search(r"fps=([\d.]+)", display)
-        if match:
-            fps = match.group(1)
-
-    return f"{round(float(fps))} Hz" if fps else "Unknown"

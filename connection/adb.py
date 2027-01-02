@@ -25,12 +25,6 @@ def run_adb(*args, device=None, timeout=15):
     )
     return (result.stdout + result.stderr).strip()
 
-def adb_version():
-    return run_adb("version")
-
-def adb_devices():
-    return run_adb("devices")
-
 def adb_pair(ip_port, code):
     return run_adb("pair", ip_port, code)
 

@@ -284,20 +284,20 @@ main {
 }
 
 .about,
-.features,
 .news {
   margin-bottom: 56px;
 }
 
 .about {
-  max-width: 640px;
-  margin-left: auto;
-  margin-right: auto;
   text-align: center;
 }
 
+.about p {
+  max-width: 640px;
+  margin: 0 auto;
+}
+
 .about h2,
-.features h2,
 .news h2 {
   font-size: 1.25rem;
   margin-bottom: 14px;
@@ -330,28 +330,6 @@ main {
   background: var(--chip);
   font-size: 0.85rem;
   font-weight: 600;
-}
-
-.feature-list {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  column-gap: 40px;
-}
-
-.feature {
-  padding: 18px 0;
-  border-top: 1px solid var(--border);
-}
-
-.feature h3 {
-  font-size: 1rem;
-  color: var(--blue);
-  margin-bottom: 4px;
-}
-
-.feature p {
-  font-size: 0.9rem;
-  color: var(--gray);
 }
 
 .release {
@@ -417,6 +395,11 @@ main {
 
 .previews {
   margin-bottom: 48px;
+}
+
+main > section + section {
+  border-top: 1px solid var(--border);
+  padding-top: 48px;
 }
 
 .previews h2 {
@@ -560,7 +543,6 @@ main {
   .hero { padding: 44px 0 36px; }
   .hero h1 { font-size: 2rem; }
   .subtitle { font-size: 0.95rem; }
-  .feature-list { grid-template-columns: 1fr; }
   .cta-row .btn { width: 100%; }
   .tab { min-height: 40px; }
 }

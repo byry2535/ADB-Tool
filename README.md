@@ -66,7 +66,7 @@ Package the app into a standalone `--onedir` bundle using **PyInstaller**:
 ```powershell
 pip install pyinstaller
 
-pyinstaller --clean --noconfirm --windowed --onedir --name "ADB Tool" `
+python -m PyInstaller --clean --noconfirm --windowed --onedir --name "ADB Tool" `
   --icon "assets\adbtool.ico" `
   --collect-all flet `
   main.py

@@ -10,7 +10,6 @@ VIBRATION_KEYS = (
     "alarm_vibration_intensity",
     "media_vibration_intensity",
 )
-VIBRATION_BACKUP = {}
 
 def adb_get_setting(device, namespace, key):
     return run_adb("shell", "settings", "get", namespace, key, device=device)
@@ -35,9 +34,6 @@ def adb_set_volume(device, value):
 
 def adb_keyevent(device, keycode):
     return run_adb("shell", "input", "keyevent", str(keycode), device=device)
-
-def adb_open_settings(device):
-    return run_adb("shell", "am", "start", "-a", "android.settings.SETTINGS", device=device)
 
 def adb_lock_screen(device):
     return run_adb("shell", "input", "keyevent", "26", device=device)
@@ -76,13 +72,15 @@ def get_controls(device):
         "vibration_off": adb_get_setting(device, "system", "haptic_feedback_enabled") == "0",
         "auto_rotate": adb_get_setting(device, "system", "accelerometer_rotation").strip() == "1",
         "stay_awake": stay_awake_val not in ("", "0", "null"),
+        "show_touches": adb_get_setting(device, "system", "show_touches").strip() == "1",
     }
+
+
+def set_show_touches(device, enabled):
+    return adb_put_setting(device, "system", "show_touches", 1 if enabled else 0)
 
 def set_auto_rotate(device, enabled):
     return adb_put_setting(device, "system", "accelerometer_rotation", 1 if enabled else 0)
-
-def set_user_rotation(device, rotation):
-    return adb_put_setting(device, "system", "user_rotation", int(rotation))
 
 def set_stay_awake(device, enabled):
     return adb_put_setting(device, "global", "stay_on_while_plugged_in", 7 if enabled else 0)
@@ -98,12 +96,6 @@ def media_previous(device):
 
 def media_mute(device):
     return adb_keyevent(device, 164)
-
-def expand_notifications(device):
-    return run_adb("shell", "cmd", "statusbar", "expand-notifications", device=device)
-
-def expand_quick_settings(device):
-    return run_adb("shell", "cmd", "statusbar", "expand-settings", device=device)
 
 def set_wifi(device, enabled):
     return adb_svc(device, "wifi", enabled)
@@ -128,25 +120,16 @@ def set_grayscale(device, enabled):
 
 def set_vibration_off(device, off):
     if off:
-        if device not in VIBRATION_BACKUP:
-            VIBRATION_BACKUP[device] = {key: adb_get_setting(device, "system", key) for key in VIBRATION_KEYS}
         for key in VIBRATION_KEYS:
             adb_put_setting(device, "system", key, 0)
         return ""
 
-    backup = VIBRATION_BACKUP.pop(device, {})
     for key in VIBRATION_KEYS:
-        previous = backup.get(key, "")
-        if previous and previous != "null":
-            adb_put_setting(device, "system", key, previous)
-        elif key == "haptic_feedback_enabled":
+        if key == "haptic_feedback_enabled":
             adb_put_setting(device, "system", key, 1)
         else:
             adb_delete_setting(device, "system", key)
     return ""
-
-def launch_phone_settings(device):
-    return adb_open_settings(device)
 
 def press_recents(device):
     return adb_keyevent(device, 187)

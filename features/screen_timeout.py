@@ -10,21 +10,6 @@ else:
 
 OUTPUT_ROOT = PROJECT_ROOT / "screenshots"
 
-TIMEOUT_PRESETS = (
-    ("1min", 60_000),
-    ("2mins", 120_000),
-    ("3mins", 180_000),
-    ("4mins", 240_000),
-    ("5mins", 300_000),
-    ("6mins", 360_000),
-    ("7mins", 420_000),
-    ("8mins", 480_000),
-    ("9mins", 540_000),
-    ("10mins", 600_000),
-    ("20mins", 1_200_000),
-    ("30mins", 1_800_000),
-)
-
 def get_screen_timeout(device):
     out = run_adb("shell", "settings", "get", "system", "screen_off_timeout", device=device).strip()
     return int(out) if out.isdigit() else None

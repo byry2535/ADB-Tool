@@ -165,7 +165,8 @@ function setDownload(release, downloads) {
   });
   const info = document.getElementById("release-info");
   const size = (asset.size / 1048576).toFixed(1);
-  const parts = [`Version ${release.tag_name.replace(/^v/i, "")}`, `${size} MB`];
+  const date = new Date(release.published_at).toLocaleDateString("en-US", { dateStyle: "long" });
+  const parts = [`Version ${release.tag_name.replace(/^v/i, "")}`, `Released ${date}`, `${size} MB`];
   if (downloads) parts.push(`${downloads.toLocaleString("en-US")} ${downloads === 1 ? "download" : "downloads"}`);
   info.textContent = parts.join(" · ");
   info.hidden = false;
@@ -231,7 +232,7 @@ if ("IntersectionObserver" in window) {
       observer.unobserve(entry.target);
     });
   });
-  document.querySelectorAll(".about, .features, .previews, .news").forEach((el) => {
+  document.querySelectorAll(".about, .previews, .news").forEach((el) => {
     el.classList.add("reveal");
     observer.observe(el);
   });

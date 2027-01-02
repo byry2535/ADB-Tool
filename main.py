@@ -5,31 +5,28 @@ import ctypes
 import os
 import sys
 import subprocess
-from connection.adb import adb_connect, adb_disconnect, adb_kill_server, adb_pair
+from connection.adb import ADB_PATH, adb_connect, adb_disconnect, adb_kill_server, adb_pair
 from connection.devices import get_usb_devices, is_device_online
 from connection.settings import load_settings, save_settings
 from features.animations import get_animation_scales, reset_animation_scales, set_all_animation_scales
 from features.controls import (
-    expand_notifications, expand_quick_settings, get_controls, launch_phone_settings,
-    lock_screen, media_mute, media_next, media_play_pause, media_previous, press_back,
-    press_home, press_recents, reboot_phone, set_airplane, set_auto_rotate,
-    set_bluetooth, set_brightness_percent, set_grayscale, set_stay_awake,
-    set_vibration_off, set_volume_percent, set_wifi, shutdown_phone,
-    wake_screen,
+    get_controls, lock_screen, media_mute, media_next, media_play_pause,
+    media_previous, press_back, press_home, press_recents, reboot_phone,
+    set_airplane, set_auto_rotate, set_bluetooth, set_brightness_percent,
+    set_grayscale, set_show_touches, set_stay_awake, set_vibration_off,
+    set_volume_percent, set_wifi, shutdown_phone, wake_screen,
 )
 from features.device_info import get_device_info
 from features.display import apply_display, get_display, reset_display, restore_display
-from features.packages import (
-    clear_cache, clear_data, disable_app, force_stop, get_package_inspector,
-    get_packages, uninstall_app,
-)
+from features.packages import get_packages
 from features.logcat import clear_logcat, start_logcat
 from features.screen_timeout import (
-    TIMEOUT_PRESETS, clear_global_cache, get_screen_timeout,
+    clear_global_cache, get_screen_timeout,
     set_screen_timeout, take_screenshot,
 )
+from features.shell import run_shell_command
 
-APP_VERSION = "1.0"
+APP_VERSION = "2.0"
 
 PALETTES = {
     "dark": {
@@ -93,23 +90,6 @@ TABS = {
     "control": "Control Center",
 }
 
-PROTECTED_PACKAGES = {
-    "android",
-    "com.android.systemui",
-    "com.android.settings",
-    "com.android.phone",
-    "com.android.providers.settings",
-    "com.android.launcher3",
-    "com.sec.android.app.launcher",
-    "com.google.android.apps.nexuslauncher",
-}
-
-ANIMATIONS = {
-    "window": "Window animation scale",
-    "transition": "Transition animation scale",
-    "animator": "Animator duration scale",
-}
-
 WINDOW_WIDTH_RATIO = 0.625
 PAGE_PADDING = 8
 WINDOW_HEIGHT_RATIO = 0.74
@@ -127,9 +107,15 @@ async def main(page: ft.Page):
     base_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
     page.window.icon = os.path.join(base_dir, "assets", "adbtool.ico")
     page.padding = PAGE_PADDING
-    scrollbar = ft.ScrollbarTheme(thickness=4, radius=2)
-    page.theme = ft.Theme(scrollbar_theme=scrollbar)
-    page.dark_theme = ft.Theme(scrollbar_theme=scrollbar)
+    scrollbar = ft.ScrollbarTheme(thickness=1, radius=999)
+    page.theme = ft.Theme(
+        color_scheme_seed=PALETTES["light"]["blue"],
+        scrollbar_theme=scrollbar,
+    )
+    page.dark_theme = ft.Theme(
+        color_scheme_seed=PALETTES["dark"]["blue"],
+        scrollbar_theme=scrollbar,
+    )
     screen_width, screen_height = screen_size()
     page.window.width = int(screen_width * WINDOW_WIDTH_RATIO)
     page.window.height = int(screen_height * WINDOW_HEIGHT_RATIO)
@@ -137,6 +123,8 @@ async def main(page: ft.Page):
     page.window.maximizable = False
 
     settings = load_settings()
+    if "welcome" not in settings:
+        settings["welcome"] = True
     c = dict(PALETTES["dark"])
     state = {
         "device": None,
@@ -148,12 +136,11 @@ async def main(page: ft.Page):
         "via": "wired",
         "usb": [],
         "usb_selected": None,
-        "screen": "connect",
+        "screen": "welcome" if settings.get("welcome", True) else "connect",
+        "welcome_step": 0,
         "info": None,
         "watcher": None,
         "display": None,
-        "controls": None,
-        "card_size": (150, 75),
         "log_proc": None,
         "log_task": None,
         "log_running": False,
@@ -164,12 +151,33 @@ async def main(page: ft.Page):
     }
     rows = {}
 
-    pair_entry = ft.TextField(label="Pairing IP:PORT", expand=True)
-    code_entry = ft.TextField(label="Code", width=130)
+    pair_clear_btn = ft.IconButton(
+        icon=ft.Icons.CLOSE,
+        icon_size=16,
+        tooltip="Clear pairing address",
+        visible=False,
+    )
+    pair_entry = ft.TextField(label="Pairing IP:PORT", expand=True, suffix_icon=pair_clear_btn)
+
+    code_clear_btn = ft.IconButton(
+        icon=ft.Icons.CLOSE,
+        icon_size=16,
+        tooltip="Clear code",
+        visible=False,
+    )
+    code_entry = ft.TextField(label="Code", width=130, suffix_icon=code_clear_btn)
     pair_btn = ft.OutlinedButton("Pair", width=130)
 
+    connect_clear_btn = ft.IconButton(
+        icon=ft.Icons.CLOSE,
+        icon_size=16,
+        tooltip="Clear connect address",
+        visible=False,
+    )
     connect_entry = ft.TextField(
-        label="Connect IP:PORT (from the Wireless debugging screen)", expand=True
+        label="Connect IP:PORT (from the Wireless debugging screen)",
+        expand=True,
+        suffix_icon=connect_clear_btn,
     )
     connect_btn = ft.FilledButton("Connect", width=130)
 
@@ -191,6 +199,7 @@ async def main(page: ft.Page):
     vibration_switch = ft.Switch()
     rotate_switch = ft.Switch()
     stay_awake_switch = ft.Switch()
+    show_touches_switch = ft.Switch()
     brightness_slider = ft.Slider(min=0, max=100, value=50, height=24)
     brightness_text = ft.Text("50%", weight=ft.FontWeight.BOLD)
     volume_slider = ft.Slider(min=0, max=100, value=50, height=24)
@@ -201,7 +210,20 @@ async def main(page: ft.Page):
     animation_reset_btn = ft.OutlinedButton("Reset to 1.0x", width=160)
     dashboard_col = ft.Column(expand=True, spacing=16, scroll=ft.ScrollMode.AUTO)
 
-    status = ft.Text("", size=12, color=c["gray"], visible=False)
+    status = ft.Text("Ready", size=12, color=c["gray"])
+    status_bar = ft.Container(
+        bgcolor=c["card"],
+        border_radius=16,
+        padding=ft.Padding.symmetric(horizontal=16, vertical=10),
+        content=ft.Row(
+            spacing=8,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                ft.Icon(ft.Icons.TERMINAL, size=15, color=c["gray"]),
+                ft.Container(status, expand=True),
+            ],
+        ),
+    )
 
     about_btn = ft.IconButton(icon=ft.Icons.INFO_OUTLINE, tooltip="About")
     settings_btn = ft.IconButton(icon=ft.Icons.SETTINGS, tooltip="Settings")
@@ -215,12 +237,24 @@ async def main(page: ft.Page):
     count_chip = ft.Container(
         content=count_number,
         bgcolor=c["chip"],
-        border_radius=20,
+        border_radius=4,
         padding=10,
     )
 
+    app_search_clear_btn = ft.IconButton(
+        icon=ft.Icons.CLOSE,
+        icon_size=16,
+        tooltip="Clear search",
+        visible=False,
+    )
+    app_search_field = ft.TextField(
+        label="Search apps",
+        hint_text="Filter by package name",
+        expand=True,
+        dense=True,
+        suffix_icon=app_search_clear_btn,
+    )
     list_view = ft.ListView(expand=True, spacing=2)
-    action_bar = ft.Row(wrap=True, spacing=8, run_spacing=8, visible=False)
 
     display_default = ft.Text("", color=c["gray"])
     display_current = ft.Text("", weight=ft.FontWeight.BOLD)
@@ -232,9 +266,26 @@ async def main(page: ft.Page):
 
     theme_row = ft.Row(spacing=6)
     timeout_current = ft.Text("", weight=ft.FontWeight.BOLD)
-    timeout_row = ft.Row(wrap=True, spacing=8, run_spacing=8)
+    timeout_slider = ft.Slider(min=1, max=30, divisions=29, value=3, expand=True)
 
     log_list = ft.ListView(expand=True, spacing=2, auto_scroll=True)
+    shell_clear_text_btn = ft.IconButton(
+        icon=ft.Icons.CLOSE,
+        icon_size=16,
+        tooltip="Clear text",
+        visible=False,
+    )
+    shell_input = ft.TextField(
+        label="Shell command",
+        hint_text="e.g. wm size or adb shell wm size",
+        expand=True,
+        dense=True,
+        suffix_icon=shell_clear_text_btn,
+    )
+    shell_run_btn = ft.FilledButton("Run", icon=ft.Icons.PLAY_ARROW)
+    shell_clear_btn = ft.OutlinedButton("Clear", icon=ft.Icons.DELETE_SWEEP)
+    shell_output = ft.ListView(expand=True, spacing=2, auto_scroll=True)
+    state["shell_lines"] = []
     log_toggle_btn = ft.FilledButton("Start", icon=ft.Icons.PLAY_ARROW)
     log_search_field = ft.TextField(
         label="Search logs",
@@ -278,9 +329,13 @@ async def main(page: ft.Page):
 
     def set_status(text, tone="gray"):
         state["tone"] = tone
-        status.value = text
-        status.color = c[tone]
-        status.visible = bool(text)
+        status.value = text or "Ready"
+        status.color = c[tone] if text else c["gray"]
+        try:
+            status.update()
+            status_bar.update()
+        except Exception:
+            pass
         page.update()
 
     def show_alert(title, message, detail=None):
@@ -291,17 +346,33 @@ async def main(page: ft.Page):
         page.show_dialog(
             ft.AlertDialog(
                 modal=True,
+                bgcolor=c["card"],
+                shape=ft.RoundedRectangleBorder(radius=24),
                 title=ft.Text(title),
                 content=ft.Container(
                     width=380,
                     content=ft.Column(body, tight=True, spacing=10),
                 ),
-                actions=[ft.TextButton("OK", on_click=lambda e: page.pop_dialog())],
+                actions=[
+                    ft.TextButton(
+                        "OK",
+                        style=m3_button_style(),
+                        on_click=lambda e: page.pop_dialog(),
+                    )
+                ],
             )
         )
 
+    def m3_button_style(color=None, bgcolor=None, side=None, radius=14):
+        return ft.ButtonStyle(
+            color=color,
+            bgcolor=bgcolor,
+            side=side,
+            shape=ft.RoundedRectangleBorder(radius=radius),
+        )
+
     def disconnect_style():
-        return ft.ButtonStyle(color=c["red"], side=ft.BorderSide(1, c["red"]))
+        return m3_button_style(color=c["red"], side=ft.BorderSide(1, c["red"]), radius=14)
 
     def apply_theme():
         mode = settings["theme"]
@@ -310,7 +381,8 @@ async def main(page: ft.Page):
         c.update(PALETTES["dark" if is_dark else "light"])
 
         page.bgcolor = c["bg"]
-        status.color = c[state["tone"]]
+        status_bar.bgcolor = c["card"]
+        status.color = c[state["tone"]] if status.value and status.value != "Ready" else c["gray"]
         connected_label.color = c["green"]
         count_number.color = c["blue"]
         count_chip.bgcolor = c["chip"]
@@ -320,64 +392,37 @@ async def main(page: ft.Page):
             selected_row = rows.get(package)
             if selected_row is not None:
                 selected_row.bgcolor = c["selected"]
-
-    def on_select(e):
-        package = e.control.data
-        if package in state["selection"]:
-            state["selection"].discard(package)
-            e.control.bgcolor = None
-        else:
-            state["selection"].add(package)
-            e.control.bgcolor = c["selected"]
-        update_action_bar()
         page.update()
+
+    def filtered_packages():
+        query = (app_search_field.value or "").strip().lower()
+        if not query:
+            return state["packages"]
+        return [pkg for pkg in state["packages"] if query in pkg.lower()]
 
     def render_packages():
         rows.clear()
         state["selection"] = set()
+        visible_packages = filtered_packages()
 
-        for package in state["packages"]:
+        for package in visible_packages:
             rows[package] = ft.Container(
-                content=ft.Text(package, font_family="Consolas", size=13),
+                content=ft.Text(package, font_family="Consolas", size=13, selectable=True),
                 data=package,
                 padding=8,
-                border_radius=6,
-                on_click=on_select,
+                border_radius=4,
             )
         list_view.controls = list(rows.values())
-        count_number.value = str(len(state["packages"]))
-        update_action_bar()
+        count_number.value = str(len(visible_packages))
         page.update()
-
-    def update_action_bar():
-        selection = state["selection"]
-        action_bar.visible = bool(selection)
-        if not selection:
-            return
-
-        kind = KINDS[state["kind"]]
-        danger = ft.ButtonStyle(color=c["red"], side=ft.BorderSide(1, c["red"]))
-        buttons = [ft.Text(f"{len(selection)} selected", weight=ft.FontWeight.BOLD)]
-
-        if kind != "uninstalled":
-            buttons.append(ft.OutlinedButton("Force stop", icon=ft.Icons.STOP_CIRCLE, on_click=on_force_stop))
-            buttons.append(ft.OutlinedButton("Clear cache", icon=ft.Icons.CLEANING_SERVICES, on_click=on_clear_cache))
-            buttons.append(ft.OutlinedButton("Clear data", icon=ft.Icons.DELETE_SWEEP, style=danger, on_click=on_clear_data))
-            if kind != "disabled":
-                buttons.append(ft.OutlinedButton("Disable", icon=ft.Icons.BLOCK, style=danger, on_click=on_disable))
-            buttons.append(
-                ft.OutlinedButton("Uninstall (app & data)", icon=ft.Icons.DELETE, style=danger, on_click=on_uninstall)
-            )
-
-        if len(selection) == 1:
-            buttons.insert(1, ft.OutlinedButton("Inspect", icon=ft.Icons.INFO, on_click=on_inspect_package))
-        buttons.append(ft.TextButton("Clear selection", on_click=on_clear_selection))
-        action_bar.controls = buttons
 
     def render_kinds():
         kind_row.controls = [
             (ft.FilledButton if label == state["kind"] else ft.OutlinedButton)(
-                label, data=label, on_click=on_kind
+                label,
+                data=label,
+                style=m3_button_style(radius=999),
+                on_click=on_kind,
             )
             for label in KINDS
         ]
@@ -385,7 +430,10 @@ async def main(page: ft.Page):
     def render_modes():
         mode_row.controls = [
             (ft.FilledButton if value == state["mode"] else ft.OutlinedButton)(
-                label, data=value, on_click=on_mode
+                label,
+                data=value,
+                style=m3_button_style(radius=999),
+                on_click=on_mode,
             )
             for value, label in MODES.items()
         ]
@@ -410,7 +458,7 @@ async def main(page: ft.Page):
             ),
             data=device["serial"],
             bgcolor=c["selected"] if device["serial"] == state["usb_selected"] else None,
-            border_radius=8,
+            border_radius=4,
             padding=10,
             on_click=on_usb_select,
         )
@@ -454,9 +502,14 @@ async def main(page: ft.Page):
 
     def build_connect_card():
         render_modes()
+        field_border = ft.OutlineInputBorder(border_radius=ft.BorderRadius.all(14))
+        for field in (pair_entry, code_entry, connect_entry):
+            field.border = field_border
+        for btn in (pair_btn, connect_btn, usb_refresh_btn, usb_connect_btn):
+            btn.style = m3_button_style(radius=14)
         panel = build_wired_panel() if state["mode"] == "wired" else build_wireless_panel()
         return ft.Container(
-            bgcolor=c["card"], border_radius=10, padding=16, expand=True,
+            bgcolor=c["card"], border_radius=24, padding=20, expand=True,
             content=ft.Column(
                 expand=True,
                 spacing=10,
@@ -478,8 +531,68 @@ async def main(page: ft.Page):
         )
 
     def build_apps_card():
+        count_chip.bgcolor = c["accent_bg"]
+        count_chip.border_radius = 999
+        count_chip.padding = ft.Padding.symmetric(horizontal=14, vertical=6)
+        count_number.size = 14
+
+        header = ft.Row(
+            spacing=12,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                m3_icon_badge(ft.Icons.APPS, tint=c["blue"], bg=c["accent_bg"]),
+                ft.Column(
+                    spacing=2,
+                    expand=True,
+                    controls=[
+                        ft.Text("App lists", size=22, weight=ft.FontWeight.BOLD, color=c["text"]),
+                        ft.Text("Browse all, user and system apps", size=12, color=c["gray"]),
+                    ],
+                ),
+                ft.Row(
+                    spacing=8,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        ft.Text("Total", size=12, weight=ft.FontWeight.W_600, color=c["gray"]),
+                        count_chip,
+                    ],
+                ),
+            ],
+        )
+
+        app_search_field.border = ft.OutlineInputBorder(border_radius=ft.BorderRadius.all(12))
+        app_search_field.bgcolor = c["card"]
+
+        filter_bar = ft.Container(
+            bgcolor=c["chip"],
+            border_radius=16,
+            padding=10,
+            content=ft.Row(
+                spacing=10,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Container(content=app_search_field, expand=True),
+                    ft.Row(
+                        wrap=True,
+                        spacing=6,
+                        run_spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[kind_row],
+                    ),
+                ],
+            ),
+        )
+
+        list_panel = ft.Container(
+            bgcolor=c["chip"],
+            border_radius=18,
+            padding=12,
+            expand=True,
+            content=list_view,
+        )
+
         return ft.Container(
-            bgcolor=c["card"], border_radius=10, padding=16, expand=True,
+            bgcolor=c["card"], border_radius=24, padding=18, expand=True,
             content=ft.Column(
                 expand=True,
                 spacing=12,
@@ -489,20 +602,9 @@ async def main(page: ft.Page):
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         controls=[back_btn, ft.Container(connected_label, expand=True), about_btn, settings_btn, disconnect_btn],
                     ),
-                    ft.Row(
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        controls=[
-                            kind_row,
-                            ft.Container(expand=True),
-                            ft.Row(
-                                spacing=8,
-                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                                controls=[ft.Text("Total Apps", color=c["gray"]), count_chip],
-                            ),
-                        ],
-                    ),
-                    action_bar,
-                    list_view,
+                    header,
+                    filter_bar,
+                    list_panel,
                 ],
             ),
         )
@@ -512,32 +614,11 @@ async def main(page: ft.Page):
         columns = 4 if inner >= 1000 else 3 if inner >= 650 else 2
         return int((inner - 12 * (columns - 1)) / columns)
 
-    def section(title, cards, expand=False, layout="wrap"):
-        shown = [item for item in cards if item is not None]
-        body = (
-            ft.Column(spacing=8, controls=shown)
-            if layout == "column"
-            else ft.Row(wrap=True, spacing=8, run_spacing=8, controls=shown)
-        )
-        return ft.Container(
-            bgcolor=c["chip"],
-            border_radius=20,
-            padding=14,
-            expand=expand,
-            content=ft.Column(
-                spacing=10,
-                controls=[
-                    ft.Text(title, size=12, weight=ft.FontWeight.W_600, color=c["gray"]),
-                    body,
-                ],
-            ),
-        )
-
     def feature_card(icon, title, subtitle, on_click, tint=None, expand=False, height=None):
         accent = tint or c["blue"]
         return ft.Container(
             bgcolor=c["chip_high"],
-            border_radius=20,
+            border_radius=4,
             padding=18,
             width=None if expand else card_width(),
             height=height,
@@ -566,17 +647,7 @@ async def main(page: ft.Page):
             ),
         )
 
-    def _parse_ratio(primary_text, detail_text):
-        try:
-            total = float(str(primary_text).split()[0])
-            usable = float(str(detail_text).split()[0]) if detail_text else 0.0
-            if total > 0:
-                return max(0.0, min(1.0, usable / total))
-        except (ValueError, IndexError):
-            pass
-        return 0.0
-
-    def m3_pill(icon, text, tint=None, bg=None, icon_size=14, text_size=12, pad_x=10, pad_y=5):
+    def m3_pill(icon, text, tint=None, bg=None, icon_size=14, text_size=12, pad_x=12, pad_y=6):
         return ft.Container(
             bgcolor=bg or c["chip_high"],
             border_radius=999,
@@ -594,96 +665,21 @@ async def main(page: ft.Page):
 
     def m3_icon_badge(icon, tint=None, bg=None):
         return ft.Container(
-            width=36,
-            height=36,
-            border_radius=12,
+            width=38,
+            height=38,
+            border_radius=14,
             bgcolor=bg or c["accent_bg"],
             alignment=ft.Alignment(0, 0),
             content=ft.Icon(icon, size=18, color=tint or c["blue"]),
         )
 
-    def m3_bento_card(title, icon, body_controls, tint=None, expand=False, height=None):
-        return ft.Container(
-            bgcolor=c["chip"],
-            border_radius=24,
-            padding=18,
-            height=height,
-            expand=expand if height is None else False,
-            content=ft.Column(
-                spacing=12,
-                controls=[
-                    ft.Row(
-                        spacing=10,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        controls=[
-                            m3_icon_badge(icon, tint=tint),
-                            ft.Text(title, size=13, weight=ft.FontWeight.W_600, color=c["gray"]),
-                        ],
-                    ),
-                    *body_controls,
-                ],
-            ),
-        )
-
-    def m3_metric_row(label, value, detail=None):
-        row = ft.Row(
-            controls=[
-                ft.Text(label, size=12, color=c["gray"]),
-                ft.Container(expand=True),
-                ft.Text(value, size=13, weight=ft.FontWeight.W_600, color=c["text"]),
-            ]
-        )
-        if not detail:
-            return row
-        return ft.Column(
-            spacing=1,
-            controls=[
-                row,
-                ft.Row(
-                    controls=[
-                        ft.Container(expand=True),
-                        ft.Text(
-                            detail,
-                            size=11,
-                            color=c["gray"],
-                            max_lines=1,
-                            overflow=ft.TextOverflow.ELLIPSIS,
-                        ),
-                    ]
-                ),
-            ],
-        )
-
-    def m3_progress_item(label, value, detail, color):
-        ratio = _parse_ratio(value, detail)
-        return ft.Column(
-            spacing=5,
-            controls=[
-                ft.Row(
-                    controls=[
-                        ft.Text(label, size=12, color=c["gray"]),
-                        ft.Container(expand=True),
-                        ft.Text(value, size=13, weight=ft.FontWeight.BOLD, color=c["text"]),
-                    ]
-                ),
-                ft.ProgressBar(
-                    value=ratio,
-                    height=8,
-                    border_radius=999,
-                    color=color,
-                    bgcolor=c["chip_high"],
-                ),
-                ft.Text(detail or "", size=11, color=c["gray"]),
-            ],
-        )
-
     def fill_dashboard():
         info = state["info"]
         via_label = "USB" if state["via"] == "wired" else "Wi-Fi"
-        device_sub.value = f"{via_label} · {state['device']}"
         device_sub.color = c["gray"]
 
         if info is None:
+            device_sub.value = f"{via_label} · {state['device']}"
             device_name.value = "Reading device info..."
             sections_col.controls = [
                 ft.Container(
@@ -694,33 +690,19 @@ async def main(page: ft.Page):
             ]
             return
 
+        model_label = info.get("model_name")
+        if model_label and model_label != info["name"]:
+            device_sub.value = f"{model_label} · {via_label} · {state['device']}"
+        else:
+            device_sub.value = f"{via_label} · {state['device']}"
+
         device_name.value = info["name"]
 
-        try:
-            bat_ratio = max(0.0, min(1.0, int(str(info["battery"]).rstrip("%")) / 100))
-        except ValueError:
-            bat_ratio = 0.0
-
-        bat_color = c["green"] if info["charging"] else (c["red"] if bat_ratio <= 0.2 else c["blue"])
-        bat_icon = ft.Icons.BATTERY_CHARGING_FULL if info["charging"] else ft.Icons.BATTERY_FULL
-        lock_icon = ft.Icons.LOCK_OPEN if info["bootloader"] == "Unlocked" else ft.Icons.LOCK
-
-        hero_pills = [
-            m3_pill(ft.Icons.CODE, f"API {info['api']}", bg=c["card"]),
-            m3_pill(lock_icon, info["bootloader"], bg=c["card"]),
-            m3_pill(
-                ft.Icons.ADMIN_PANEL_SETTINGS,
-                f"Root: {info['root']}",
-                tint=c["amber"] if info["root"] == "Yes" else c["gray"],
-                bg=c["card"],
-            ),
-            m3_pill(ft.Icons.TIMER, f"Up {info['uptime']}", bg=c["card"]),
-        ]
-        if info.get("screen_state"):
-            hero_pills.append(m3_pill(ft.Icons.SCREEN_LOCK_PORTRAIT, info["screen_state"], bg=c["card"]))
-
-        hero_controls = [
-            ft.Row(
+        hero_strip = ft.Container(
+            bgcolor=c["selected"],
+            border_radius=18,
+            padding=14,
+            content=ft.Row(
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 controls=[
                     m3_icon_badge(ft.Icons.SMARTPHONE, tint=c["blue"], bg=c["card"]),
@@ -728,7 +710,7 @@ async def main(page: ft.Page):
                         spacing=2,
                         expand=True,
                         controls=[
-                            ft.Text(info["name"], size=22, weight=ft.FontWeight.BOLD, color=c["text"]),
+                            ft.Text(info["name"], size=19, weight=ft.FontWeight.BOLD, color=c["text"]),
                             ft.Text(device_sub.value, size=12, color=c["gray"]),
                         ],
                     ),
@@ -737,195 +719,231 @@ async def main(page: ft.Page):
                         f"Android {info['android']}",
                         tint=c["green"],
                         bg=c["card"],
-                        icon_size=20,
-                        text_size=14,
-                        pad_x=14,
-                        pad_y=8,
+                        icon_size=18,
+                        text_size=13,
+                        pad_x=12,
+                        pad_y=6,
                     ),
                 ],
             ),
-            ft.Row(
-                wrap=True,
-                spacing=8,
-                run_spacing=8,
-                controls=hero_pills,
-            ),
-        ]
-
-        hero_card = ft.Container(
-            bgcolor=c["selected"],
-            border_radius=28,
-            padding=22,
-            content=ft.Column(
-                spacing=14,
-                controls=hero_controls,
-            ),
         )
-
-        row_height = 220
-        bottom_height = 215
-
-        source_text = info.get("charge_source") or via_label
-        source_icon = ft.Icons.USB if "USB" in source_text else (
-            ft.Icons.WIFI if "Wi-Fi" in source_text else ft.Icons.POWER
-        )
-
-        battery_rows = [m3_metric_row("Temperature", info["temperature"])]
-        if info.get("battery_health"):
-            battery_rows.append(m3_metric_row("Health", info["battery_health"]))
-        if info.get("voltage"):
-            battery_rows.append(m3_metric_row("Voltage", info["voltage"]))
-
-        battery_body = [
-            ft.Row(
-                vertical_alignment=ft.CrossAxisAlignment.END,
-                controls=[
-                    ft.Text(info["battery"], size=32, weight=ft.FontWeight.BOLD, color=c["text"]),
-                    ft.Container(expand=True),
-                    m3_pill(source_icon, source_text, tint=c["blue"]),
-                    m3_pill(
-                        ft.Icons.BOLT if info["charging"] else ft.Icons.POWER_OFF,
-                        info["charging_text"],
-                        tint=c["green"] if info["charging"] else c["gray"],
-                    ),
-                ],
-            ),
-            ft.ProgressBar(
-                value=bat_ratio,
-                height=10,
-                border_radius=999,
-                color=bat_color,
-                bgcolor=c["chip_high"],
-            ),
-            *battery_rows,
-        ]
-
-        battery_card = m3_bento_card(
-            "Battery",
-            bat_icon,
-            battery_body,
-            tint=bat_color,
-            height=row_height,
-        )
-        battery_card.expand = True
-
-        capacity_body = [
-            m3_progress_item("Storage", info["storage"], info["storage_exact"], c["blue"]),
-            m3_progress_item("Memory (RAM)", info["ram"], info["ram_exact"], c["green"]),
-        ]
-        capacity_card = m3_bento_card(
-            "Storage & Memory",
-            ft.Icons.STORAGE,
-            capacity_body,
-            height=row_height,
-        )
-        capacity_card.expand = True
-
-        display_body = [
-            m3_metric_row("Resolution", info["resolution"]),
-            m3_metric_row("Density", info["density"]),
-            m3_metric_row("Refresh rate", info["refresh"]),
-        ]
-        display_card = m3_bento_card(
-            "Display",
-            ft.Icons.ASPECT_RATIO,
-            display_body,
-            height=row_height,
-        )
-        display_card.expand = True
-
-        hardware_rows = [m3_metric_row("Chipset (CPU)", info["chipset"])]
-        if info.get("abi"):
-            hardware_rows.append(m3_metric_row("ABI", info["abi"]))
-        if info.get("cores"):
-            hardware_rows.append(m3_metric_row("CPU cores", info["cores"]))
-        hardware_rows.append(m3_metric_row("Graphics (GPU)", info["gpu"]))
-
-        hardware_card = m3_bento_card(
-            "Hardware",
-            ft.Icons.DEVELOPER_BOARD,
-            hardware_rows,
-            height=bottom_height,
-        )
-        hardware_card.expand = True
-
-        system_rows = []
-        if info.get("build_id"):
-            system_rows.append(m3_metric_row("Build", info["build_id"]))
-        system_rows.append(m3_metric_row("Security patch", info["patch"]))
-        if info.get("selinux"):
-            system_rows.append(m3_metric_row("SELinux", info["selinux"]))
-        system_rows.append(m3_metric_row("Kernel", info["kernel"], detail=info["kernel_full"]))
-
-        system_card = m3_bento_card(
-            "System & OS",
-            ft.Icons.SECURITY,
-            system_rows,
-            height=bottom_height,
-        )
-        system_card.expand = True
 
         dashboard_col.scroll = ft.ScrollMode.AUTO
-        sections_col.controls = [
-            hero_card,
-            ft.Row(
-                spacing=12,
-                vertical_alignment=ft.CrossAxisAlignment.START,
-                controls=[battery_card, capacity_card, display_card],
-            ),
-            ft.Row(
-                spacing=12,
-                vertical_alignment=ft.CrossAxisAlignment.START,
-                controls=[hardware_card, system_card],
-            ),
-        ]
+        sections_col.spacing = 0
+        sections_col.controls = [hero_strip]
 
     def tab_width(label):
         return max(80, 12 + 9 * len(label))
 
-    def render_tabs():
-        tab_row.controls = [
-            ft.Container(
-                data=name,
-                width=tab_width(label),
-                on_click=on_tab,
-                content=ft.Column(
-                    spacing=6,
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+    def tabs_header():
+        return ft.Row(
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                ft.Container(connected_label, expand=True),
+                about_btn,
+                settings_btn,
+                disconnect_btn,
+            ],
+        )
+
+    async def on_open_controls(e):
+        show_control_screen()
+        await load_controls()
+
+    def build_tools_rows():
+        tools = sorted(
+            [
+                ("Animation scales", ft.Icons.ANIMATION, "Speed up or slow down animations", on_open_animations, c["amber"]),
+                ("App lists", ft.Icons.APPS, "Browse all, user and system apps", on_open_apps, c["blue"]),
+                ("Control center", ft.Icons.TUNE, "Quick toggles, media and power", on_open_controls, c["blue"]),
+                ("Device info", ft.Icons.MEMORY, "Inspect your device's specifications", on_open_device_info, c["green"]),
+                ("Display", ft.Icons.ASPECT_RATIO, "Change resolution and density", on_open_display, c["blue"]),
+                ("Log viewer", ft.Icons.ARTICLE_OUTLINED, "Stream device and event logs", on_open_logs, c["blue"]),
+                ("Screen timeout", ft.Icons.TIMER_OUTLINED, "Set screen-off delay in minutes", on_open_timeout, c["green"]),
+                ("Shell", ft.Icons.TERMINAL, "Run ADB shell commands", on_open_shell, c["blue"]),
+                ("System cleaner", ft.Icons.CLEANING_SERVICES, "Trim all app caches globally", on_global_clean, c["red"]),
+            ],
+            key=lambda tool: tool[0].lower(),
+        )
+
+        columns = 4
+        rows_ui = []
+        for i in range(0, len(tools), columns):
+            chunk = tools[i : i + columns]
+            cards = [
+                feature_card(icon, title, subtitle, handler, tint=tint, expand=True, height=132)
+                for title, icon, subtitle, handler, tint in chunk
+            ]
+            while len(cards) < columns:
+                cards.append(ft.Container(expand=True, height=132))
+            rows_ui.append(ft.Row(spacing=10, controls=cards))
+        return rows_ui
+
+    def build_device_info_card():
+        info = state["info"]
+        header = ft.Row(
+            spacing=12,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                m3_icon_badge(ft.Icons.MEMORY, tint=c["green"], bg=c["accent_bg"]),
+                ft.Column(
+                    spacing=2,
+                    expand=True,
                     controls=[
-                        ft.Text(
-                            label,
-                            weight=ft.FontWeight.BOLD,
-                            color=c["blue"] if state["screen"] == name else c["gray"],
-                        ),
-                        ft.Container(
-                            height=3,
-                            width=tab_width(label),
-                            border_radius=2,
-                            bgcolor=c["blue"] if state["screen"] == name else None,
-                        ),
+                        ft.Text("Device info", size=22, weight=ft.FontWeight.BOLD, color=c["text"]),
+                        ft.Text("Inspect your device's specifications", size=12, color=c["gray"]),
                     ],
                 ),
-            )
-            for name, label in TABS.items()
-        ]
-
-    def tabs_header():
-        render_tabs()
-        return ft.Column(
-            spacing=12,
-            controls=[
-                ft.Row(
-                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    controls=[ft.Container(connected_label, expand=True), about_btn, settings_btn, disconnect_btn],
+                ft.IconButton(
+                    icon=ft.Icons.REFRESH,
+                    tooltip="Refresh device info",
+                    on_click=on_open_device_info,
                 ),
-                tab_row,
             ],
+        )
+
+        if info is None:
+            body_controls = [
+                ft.Container(
+                    padding=28,
+                    alignment=ft.Alignment(0, 0),
+                    content=ft.ProgressRing(width=28, height=28, stroke_width=3, color=c["blue"]),
+                )
+            ]
+        else:
+            def spec_group(title, rows_data):
+                tiles = [
+                    ft.Container(
+                        bgcolor=c["chip_high"],
+                        border_radius=12,
+                        padding=10,
+                        width=card_width(),
+                        content=ft.Column(
+                            spacing=2,
+                            controls=[
+                                ft.Text(label, size=11, color=c["gray"]),
+                                ft.Text(
+                                    str(value or "Unknown"),
+                                    size=13,
+                                    weight=ft.FontWeight.W_600,
+                                    color=c["text"],
+                                    selectable=True,
+                                ),
+                            ],
+                        ),
+                    )
+                    for label, value in rows_data
+                ]
+                return ft.Container(
+                    bgcolor=c["chip"],
+                    border_radius=16,
+                    padding=12,
+                    content=ft.Column(
+                        spacing=8,
+                        controls=[
+                            ft.Text(title, size=12, weight=ft.FontWeight.W_600, color=c["blue"]),
+                            ft.Row(wrap=True, spacing=8, run_spacing=8, controls=tiles),
+                        ],
+                    ),
+                )
+
+            os_b = info.get("os_build", {})
+            hw = info.get("hardware", {})
+            chip = info.get("chipset", {})
+            storage = info.get("storage", {})
+            memory = info.get("memory", {})
+            disp = info.get("display", {})
+            conn = info.get("connectivity", {})
+            bat = info.get("battery", {})
+
+            body_controls = [
+                spec_group("Android", [
+                    ("Android version", os_b.get("android_version")),
+                    ("API level", os_b.get("api_level")),
+                    ("Build number", os_b.get("build_number")),
+                    ("Security patch", os_b.get("security_patch")),
+                    ("Vendor", os_b.get("vendor")),
+                    ("Bootloader", os_b.get("bootloader")),
+                    ("Boot count", os_b.get("boot_count")),
+                    ("Uptime", os_b.get("uptime")),
+                    ("USB debugging", os_b.get("usb_debugging")),
+                    ("Wireless debugging", os_b.get("wireless_debugging")),
+                    ("SELinux", os_b.get("selinux")),
+                    ("Treble", os_b.get("treble")),
+                    ("Seamless update", os_b.get("seamless_update")),
+                ]),
+                spec_group("Hardware", [
+                    ("Brand", hw.get("brand")),
+                    ("Manufacturer", hw.get("manufacturer")),
+                    ("Model", hw.get("model")),
+                    ("Board", hw.get("board")),
+                    ("Architecture", hw.get("architecture")),
+                ]),
+                spec_group("Chipset", [
+                    ("CPU", chip.get("cpu")),
+                    ("CPU cores", chip.get("cpu_cores")),
+                    ("GPU", chip.get("gpu_name")),
+                ]),
+                spec_group("Storage", [
+                    ("Total", storage.get("total")),
+                    ("Used", storage.get("used")),
+                    ("Available", storage.get("available")),
+                ]),
+                spec_group("Memory", [
+                    ("Total", memory.get("total")),
+                    ("Used", memory.get("used")),
+                    ("Available", memory.get("available")),
+                ]),
+                spec_group("Display", [
+                    ("Resolution", disp.get("resolution_current")),
+                    ("Resolution override", disp.get("resolution_override")),
+                    ("Density", disp.get("density_current")),
+                    ("Density override", disp.get("density_override")),
+                    ("Refresh rate", disp.get("refresh_rate")),
+                    ("Orientation", disp.get("orientation")),
+                ]),
+                spec_group("Connectivity", [
+                    ("Wi-Fi", conn.get("wifi_state")),
+                    ("SIM carrier", conn.get("sim_carrier")),
+                    ("SIM support", conn.get("sim_support")),
+                    ("Mobile network", conn.get("mobile_network")),
+                ]),
+                spec_group("Battery", [
+                    ("Health", bat.get("health")),
+                    ("Charging", bat.get("is_charging")),
+                    ("Technology", bat.get("technology")),
+                    ("Temperature", bat.get("temp")),
+                ]),
+            ]
+
+        return ft.Container(
+            bgcolor=c["card"],
+            border_radius=24,
+            padding=18,
+            expand=True,
+            content=ft.Column(
+                expand=True,
+                spacing=12,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                controls=[
+                    ft.Row(
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[back_btn, ft.Container(connected_label, expand=True), about_btn, settings_btn, disconnect_btn],
+                    ),
+                    header,
+                    ft.Column(expand=True, spacing=12, scroll=ft.ScrollMode.AUTO, controls=body_controls),
+                ],
+            ),
         )
 
     def build_dashboard_card():
         fill_dashboard()
-        dashboard_col.controls = [sections_col]
+        dashboard_col.scroll = ft.ScrollMode.AUTO
+        dashboard_col.controls = [
+            sections_col,
+            *build_tools_rows(),
+        ]
+
         return ft.Container(
             bgcolor=c["card"],
             border_radius=24,
@@ -938,59 +956,6 @@ async def main(page: ft.Page):
                 controls=[
                     tabs_header(),
                     dashboard_col,
-                ],
-            ),
-        )
-
-    def build_tools_card():
-        tools = sorted(
-            [
-                ("App lists", ft.Icons.APPS, "Browse all, user and system apps", on_open_apps, c["blue"]),
-                ("Animation scales", ft.Icons.ANIMATION, "Speed up or slow down animations", on_open_animations, c["amber"]),
-                ("Display", ft.Icons.ASPECT_RATIO, "Change resolution and density", on_open_display, c["blue"]),
-                ("Log viewer", ft.Icons.ARTICLE_OUTLINED, "Stream device and event logs", on_open_logs, c["blue"]),
-                ("Screen timeout", ft.Icons.TIMER_OUTLINED, "Set screen-off delay in minutes", on_open_timeout, c["green"]),
-                ("System cleaner", ft.Icons.CLEANING_SERVICES, "Trim all app caches globally", on_global_clean, c["red"]),
-            ],
-            key=lambda tool: tool[0].lower(),
-        )
-        rows_ui = []
-        for i in range(0, len(tools), 3):
-            rows_ui.append(
-                ft.Row(
-                    spacing=12,
-                    controls=[
-                        feature_card(icon, title, subtitle, handler, tint=tint, expand=True, height=176)
-                        for title, icon, subtitle, handler, tint in tools[i : i + 3]
-                    ],
-                )
-            )
-
-        grid_box = ft.Container(
-            bgcolor=c["chip"],
-            border_radius=20,
-            padding=14,
-            expand=True,
-            content=ft.Column(
-                expand=True,
-                spacing=12,
-                alignment=ft.MainAxisAlignment.CENTER,
-                controls=rows_ui,
-            ),
-        )
-
-        return ft.Container(
-            bgcolor=c["card"],
-            border_radius=24,
-            padding=18,
-            expand=True,
-            content=ft.Column(
-                expand=True,
-                spacing=14,
-                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-                controls=[
-                    tabs_header(),
-                    grid_box,
                 ],
             ),
         )
@@ -1022,36 +987,27 @@ async def main(page: ft.Page):
             ),
         )
 
-    def slider_card(icon, title, value_text, slider):
+    def slider_card(icon, value_text, slider):
         value_text.size = 12
         value_text.weight = ft.FontWeight.W_600
         value_text.color = c["blue"]
+        slider.expand = True
         return ft.Container(
             bgcolor=c["chip_high"],
-            border_radius=14,
-            padding=ft.Padding.symmetric(horizontal=10, vertical=4),
-            content=ft.Column(
-                spacing=0,
-                tight=True,
+            border_radius=4,
+            padding=ft.Padding.symmetric(horizontal=12, vertical=10),
+            content=ft.Row(
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                spacing=8,
                 controls=[
-                    ft.Row(
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        spacing=6,
-                        controls=[
-                            ft.Icon(icon, size=15, color=c["blue"]),
-                            ft.Container(
-                                ft.Text(title, size=12, weight=ft.FontWeight.W_500, color=c["gray"]),
-                                expand=True,
-                            ),
-                            ft.Container(
-                                bgcolor=c["card"],
-                                border_radius=999,
-                                padding=ft.Padding.symmetric(horizontal=8, vertical=2),
-                                content=value_text,
-                            ),
-                        ],
-                    ),
+                    ft.Icon(icon, size=18, color=c["blue"]),
                     slider,
+                    ft.Container(
+                        bgcolor=c["card"],
+                        border_radius=999,
+                        padding=ft.Padding.symmetric(horizontal=10, vertical=3),
+                        content=value_text,
+                    ),
                 ],
             ),
         )
@@ -1060,7 +1016,7 @@ async def main(page: ft.Page):
         accent = tint or c["blue"]
         return ft.Container(
             bgcolor=c["chip_high"],
-            border_radius=16,
+            border_radius=4,
             height=76,
             expand=True,
             padding=ft.Padding.symmetric(horizontal=8, vertical=8),
@@ -1083,121 +1039,123 @@ async def main(page: ft.Page):
             ),
         )
 
-    def build_control_card():
-        connectivity = ft.Container(
+    def shortcut_group(title, cards, expand=False):
+        return ft.Container(
             bgcolor=c["chip"],
-            border_radius=20,
+            border_radius=4,
+            padding=12,
+            expand=expand,
+            content=ft.Column(
+                spacing=8,
+                tight=True,
+                controls=[
+                    ft.Text(title, size=12, weight=ft.FontWeight.W_600, color=c["gray"]),
+                    ft.Row(spacing=8, controls=cards),
+                ],
+            ),
+        )
+
+    def build_control_card():
+        header = ft.Row(
+            spacing=12,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                m3_icon_badge(ft.Icons.TUNE, tint=c["blue"], bg=c["accent_bg"]),
+                ft.Column(
+                    spacing=2,
+                    expand=True,
+                    controls=[
+                        ft.Text("Control center", size=22, weight=ft.FontWeight.BOLD, color=c["text"]),
+                        ft.Text("Quick toggles, media and power", size=12, color=c["gray"]),
+                    ],
+                ),
+            ],
+        )
+
+        tile_height = 54
+
+        toggles_card = ft.Container(
+            bgcolor=c["chip"],
+            border_radius=4,
             padding=12,
             content=ft.Column(
                 spacing=8,
                 tight=True,
                 controls=[
-                    ft.Text("Connectivity", size=12, weight=ft.FontWeight.W_600, color=c["gray"]),
+                    ft.Text("Toggles", size=12, weight=ft.FontWeight.W_600, color=c["gray"]),
                     ft.Row(
                         spacing=8,
                         controls=[
-                            toggle_card(ft.Icons.WIFI, "Wi-Fi", wifi_switch, expand=True, height=50),
-                            toggle_card(ft.Icons.BLUETOOTH, "Bluetooth", bluetooth_switch, expand=True, height=50),
-                            toggle_card(ft.Icons.AIRPLANEMODE_ACTIVE, "Airplane mode", airplane_switch, expand=True, height=50),
+                            toggle_card(ft.Icons.WIFI, "Wi-Fi", wifi_switch, expand=True, height=tile_height),
+                            toggle_card(ft.Icons.BLUETOOTH, "Bluetooth", bluetooth_switch, expand=True, height=tile_height),
+                            toggle_card(ft.Icons.AIRPLANEMODE_ACTIVE, "Airplane Mode", airplane_switch, expand=True, height=tile_height),
+                            toggle_card(ft.Icons.SCREEN_ROTATION, "Auto-Rotate", rotate_switch, expand=True, height=tile_height),
+                        ],
+                    ),
+                    ft.Row(
+                        spacing=8,
+                        controls=[
+                            toggle_card(ft.Icons.FILTER_B_AND_W, "Grayscale Filter", grayscale_switch, expand=True, height=tile_height),
+                            toggle_card(ft.Icons.BATTERY_STD, "Stay Awake", stay_awake_switch, expand=True, height=tile_height),
+                            toggle_card(ft.Icons.TOUCH_APP, "Show Touches", show_touches_switch, expand=True, height=tile_height),
+                            toggle_card(ft.Icons.VIBRATION, "Disable Vibration", vibration_switch, expand=True, height=tile_height),
                         ],
                     ),
                 ],
             ),
         )
-
-        mid_panel_height = 204
-        mid_card_height = 60
 
         sliders_col = ft.Container(
             bgcolor=c["chip"],
-            border_radius=20,
+            border_radius=4,
             padding=12,
-            height=mid_panel_height,
-            expand=True,
             content=ft.Column(
                 spacing=8,
-                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                tight=True,
                 controls=[
-                    ft.Text("Brightness & volume", size=12, weight=ft.FontWeight.W_600, color=c["gray"]),
-                    slider_card(ft.Icons.BRIGHTNESS_6, "Brightness", brightness_text, brightness_slider),
-                    slider_card(ft.Icons.VOLUME_UP, "Volume", volume_text, volume_slider),
+                    ft.Text("Brightness & Volume", size=12, weight=ft.FontWeight.W_600, color=c["gray"]),
+                    slider_card(ft.Icons.BRIGHTNESS_6, brightness_text, brightness_slider),
+                    slider_card(ft.Icons.VOLUME_UP, volume_text, volume_slider),
                 ],
             ),
         )
 
-        feedback_col = ft.Container(
-            bgcolor=c["chip"],
-            border_radius=20,
-            padding=12,
-            height=mid_panel_height,
-            expand=True,
-            content=ft.Column(
-                spacing=8,
-                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                controls=[
-                    ft.Text("Display & device", size=12, weight=ft.FontWeight.W_600, color=c["gray"]),
-                    ft.Row(
-                        spacing=8,
-                        controls=[
-                            toggle_card(ft.Icons.FILTER_B_AND_W, "Grayscale filter", grayscale_switch, expand=True, height=mid_card_height),
-                            toggle_card(ft.Icons.VIBRATION, "Disable vibration", vibration_switch, expand=True, height=mid_card_height),
-                        ],
-                    ),
-                    ft.Row(
-                        spacing=8,
-                        controls=[
-                            toggle_card(ft.Icons.SCREEN_ROTATION, "Auto-rotate", rotate_switch, expand=True, height=mid_card_height),
-                            toggle_card(ft.Icons.BATTERY_STD, "Stay awake", stay_awake_switch, expand=True, height=mid_card_height),
-                        ],
-                    ),
-                ],
-            ),
-        )
-
-        shortcut_rows = [
+        navigation = shortcut_group(
+            "Navigation",
             [
                 shortcut_card(ft.Icons.ARROW_BACK, "Back", on_back_key),
                 shortcut_card(ft.Icons.HOME, "Home", on_home),
                 shortcut_card(ft.Icons.HISTORY, "Recents", on_recents),
-                shortcut_card(ft.Icons.SCREENSHOT, "Screenshot", on_screenshot),
-                shortcut_card(ft.Icons.SETTINGS, "Settings", on_launch_settings),
             ],
-            [
-                shortcut_card(ft.Icons.VOLUME_OFF, "Mute", on_media_mute),
-                shortcut_card(ft.Icons.NOTIFICATIONS, "Shade", on_expand_notifications),
-                shortcut_card(ft.Icons.TUNE, "Quick tiles", on_expand_qs),
-                shortcut_card(ft.Icons.LIGHT_MODE, "Wake", on_wake_screen, tint=c["amber"]),
-                shortcut_card(ft.Icons.LOCK, "Lock", on_lock_screen),
-            ],
+            expand=True,
+        )
+
+        media_playback = shortcut_group(
+            "Media Playback",
             [
                 shortcut_card(ft.Icons.SKIP_PREVIOUS, "Prev", on_media_prev),
                 shortcut_card(ft.Icons.PLAY_ARROW, "Play/Pause", on_media_play_pause),
                 shortcut_card(ft.Icons.SKIP_NEXT, "Next", on_media_next),
-                shortcut_card(ft.Icons.RESTART_ALT, "Reboot", on_reboot, tint=c["amber"]),
-                shortcut_card(ft.Icons.POWER_SETTINGS_NEW, "Shut down", on_shutdown, tint=c["red"]),
             ],
-        ]
+            expand=True,
+        )
 
-        shortcut_controls = [
-            ft.Text("Shortcuts", size=12, weight=ft.FontWeight.W_600, color=c["gray"]),
-        ]
-        for row in shortcut_rows:
-            shortcut_controls.append(ft.Row(spacing=8, controls=row))
-
-        shortcuts = ft.Container(
-            bgcolor=c["chip"],
-            border_radius=20,
-            padding=12,
-            content=ft.Column(
-                spacing=8,
-                tight=True,
-                controls=shortcut_controls,
-            ),
+        system_control = shortcut_group(
+            "System Control",
+            [
+                shortcut_card(ft.Icons.VOLUME_OFF, "Mute", on_media_mute),
+                shortcut_card(ft.Icons.SCREENSHOT, "Screenshot", on_screenshot),
+                shortcut_card(ft.Icons.LIGHT_MODE, "Wake", on_wake_screen, tint=c["amber"]),
+                shortcut_card(ft.Icons.LOCK, "Lock", on_lock_screen),
+                shortcut_card(ft.Icons.RESTART_ALT, "Reboot", on_reboot, tint=c["amber"]),
+                shortcut_card(ft.Icons.POWER_SETTINGS_NEW, "Shutdown", on_shutdown, tint=c["red"]),
+            ],
+            expand=True,
         )
 
         return ft.Container(
             bgcolor=c["card"],
-            border_radius=24,
+            border_radius=4,
             padding=14,
             expand=True,
             content=ft.Column(
@@ -1206,34 +1164,189 @@ async def main(page: ft.Page):
                 scroll=ft.ScrollMode.AUTO,
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                 controls=[
-                    tabs_header(),
-                    connectivity,
+                    ft.Row(
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[back_btn, ft.Container(connected_label, expand=True), about_btn, settings_btn, disconnect_btn],
+                    ),
+                    header,
+                    toggles_card,
+                    sliders_col,
                     ft.Row(
                         spacing=8,
                         vertical_alignment=ft.CrossAxisAlignment.START,
-                        controls=[feedback_col, sliders_col],
+                        controls=[navigation, media_playback],
                     ),
-                    shortcuts,
+                    system_control,
                 ],
             ),
         )
 
     def fill_display():
         info = state["display"]
+        display_default.size = 15
+        display_default.weight = ft.FontWeight.W_600
         display_default.color = c["gray"]
+        display_current.size = 15
+        display_current.weight = ft.FontWeight.BOLD
+        display_current.color = c["text"]
 
         if info is None:
-            display_default.value = "Reading display settings..."
-            display_current.value = ""
+            display_default.value = "Reading..."
+            display_current.value = "Reading..."
             return
 
-        display_default.value = f"Default: {info['default_size']} · {info['default_density']} dpi"
-        display_current.value = f"Current: {info['size']} · {info['density']} dpi"
+        def_w, _, def_h = info["default_size"].partition("x")
+        cur_w, _, cur_h = info["size"].partition("x")
+        display_default.value = f"{def_w} × {def_h} · {info['default_density']} DPI"
+        display_current.value = f"{cur_w} × {cur_h} · {info['density']} DPI"
 
     def build_display_card():
         fill_display()
+
+        field_border = ft.OutlineInputBorder(border_radius=ft.BorderRadius.all(14))
+
+        width_entry.expand = True
+        width_entry.width = None
+        width_entry.border = field_border
+        width_entry.bgcolor = c["card"]
+
+        height_entry.expand = True
+        height_entry.width = None
+        height_entry.border = field_border
+        height_entry.bgcolor = c["card"]
+
+        dpi_entry.expand = True
+        dpi_entry.width = None
+        dpi_entry.border = field_border
+        dpi_entry.bgcolor = c["card"]
+
+        display_apply_btn.width = None
+        display_apply_btn.expand = True
+        display_apply_btn.height = 44
+        display_apply_btn.icon = ft.Icons.CHECK
+        display_apply_btn.style = ft.ButtonStyle(
+            bgcolor=c["selected"],
+            color=c["blue"],
+            shape=ft.RoundedRectangleBorder(radius=14),
+        )
+
+        display_reset_btn.width = None
+        display_reset_btn.expand = True
+        display_reset_btn.height = 44
+        display_reset_btn.icon = ft.Icons.RESTORE
+        display_reset_btn.style = ft.ButtonStyle(
+            bgcolor=c["chip"],
+            color=c["text"],
+            side=ft.BorderSide(1, c["chip_high"]),
+            shape=ft.RoundedRectangleBorder(radius=4),
+        )
+
+        header = ft.Row(
+            spacing=12,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                m3_icon_badge(ft.Icons.ASPECT_RATIO, tint=c["blue"], bg=c["accent_bg"]),
+                ft.Column(
+                    spacing=2,
+                    expand=True,
+                    controls=[
+                        ft.Text("Display", size=22, weight=ft.FontWeight.BOLD, color=c["text"]),
+                        ft.Text("Change resolution and density", size=12, color=c["gray"]),
+                    ],
+                ),
+            ],
+        )
+
+        metrics = ft.Row(
+            spacing=10,
+            controls=[
+                ft.Container(
+                    bgcolor=c["chip"],
+                    border_radius=4,
+                    padding=14,
+                    expand=True,
+                    content=ft.Column(
+                        spacing=4,
+                        controls=[
+                            ft.Row(
+                                spacing=6,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                controls=[
+                                    ft.Icon(ft.Icons.PHONE_ANDROID, size=15, color=c["blue"]),
+                                    ft.Text("Current", size=12, weight=ft.FontWeight.W_600, color=c["gray"]),
+                                ],
+                            ),
+                            display_current,
+                        ],
+                    ),
+                ),
+                ft.Container(
+                    bgcolor=c["chip"],
+                    border_radius=4,
+                    padding=14,
+                    expand=True,
+                    content=ft.Column(
+                        spacing=4,
+                        controls=[
+                            ft.Row(
+                                spacing=6,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                controls=[
+                                    ft.Icon(ft.Icons.RESTORE, size=15, color=c["gray"]),
+                                    ft.Text("Default", size=12, weight=ft.FontWeight.W_600, color=c["gray"]),
+                                ],
+                            ),
+                            display_default,
+                        ],
+                    ),
+                ),
+            ],
+        )
+
+        editor = ft.Container(
+            bgcolor=c["chip"],
+            border_radius=4,
+            padding=16,
+            content=ft.Column(
+                spacing=14,
+                controls=[
+                    ft.Row(
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Icon(ft.Icons.CROP, size=16, color=c["blue"]),
+                            ft.Text("Resolution", size=13, weight=ft.FontWeight.W_600, color=c["text"]),
+                        ],
+                    ),
+                    ft.Row(
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            width_entry,
+                            ft.Text("×", size=18, weight=ft.FontWeight.BOLD, color=c["gray"]),
+                            height_entry,
+                        ],
+                    ),
+                    ft.Row(
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Icon(ft.Icons.GRID_4X4, size=16, color=c["blue"]),
+                            ft.Text("Density", size=13, weight=ft.FontWeight.W_600, color=c["text"]),
+                        ],
+                    ),
+                    dpi_entry,
+                ],
+            ),
+        )
+
+        actions = ft.Row(
+            spacing=10,
+            controls=[display_apply_btn, display_reset_btn],
+        )
+
         return ft.Container(
-            bgcolor=c["card"], border_radius=10, padding=16, expand=True,
+            bgcolor=c["card"], border_radius=4, padding=18, expand=True,
             content=ft.Column(
                 expand=True,
                 spacing=10,
@@ -1250,24 +1363,8 @@ async def main(page: ft.Page):
                         controls=[
                             ft.Column(
                                 width=PANEL_WIDTH,
-                                spacing=16,
-                                controls=[
-                                    ft.Text("Resolution & density", size=22, weight=ft.FontWeight.BOLD),
-                                    ft.Column(spacing=2, controls=[display_default, display_current]),
-                                    ft.Text("Resolution", weight=ft.FontWeight.BOLD),
-                                    ft.Row(
-                                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                                        controls=[width_entry, ft.Text("×"), height_entry],
-                                    ),
-                                    ft.Text("Density", weight=ft.FontWeight.BOLD),
-                                    dpi_entry,
-                                    ft.Row([display_apply_btn, display_reset_btn]),
-                                    ft.Text(
-                                        "Changes apply to the whole phone right away. Use Reset to default to go back.",
-                                        size=12,
-                                        color=c["gray"],
-                                    ),
-                                ],
+                                spacing=14,
+                                controls=[header, metrics, editor, actions],
                             ),
                         ],
                     ),
@@ -1276,8 +1373,76 @@ async def main(page: ft.Page):
         )
 
     def build_timeout_card():
+        timeout_current.size = 13
+        timeout_current.weight = ft.FontWeight.BOLD
+        timeout_current.color = c["green"]
+
+        header = ft.Row(
+            spacing=12,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                m3_icon_badge(ft.Icons.TIMER_OUTLINED, tint=c["green"], bg=c["accent_bg"]),
+                ft.Column(
+                    spacing=2,
+                    expand=True,
+                    controls=[
+                        ft.Text("Screen timeout", size=22, weight=ft.FontWeight.BOLD, color=c["text"]),
+                        ft.Text("Set screen-off delay in minutes", size=12, color=c["gray"]),
+                    ],
+                ),
+            ],
+        )
+
+        status_card = ft.Container(
+            bgcolor=c["chip"],
+            border_radius=4,
+            padding=14,
+            content=ft.Row(
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Icon(ft.Icons.SCHEDULE, size=16, color=c["green"]),
+                    ft.Text("Current", size=12, weight=ft.FontWeight.W_600, color=c["gray"]),
+                    ft.Container(expand=True),
+                    ft.Container(
+                        bgcolor=c["card"],
+                        border_radius=4,
+                        padding=ft.Padding.symmetric(horizontal=10, vertical=3),
+                        content=timeout_current,
+                    ),
+                ],
+            ),
+        )
+
+        presets_card = ft.Container(
+            bgcolor=c["chip"],
+            border_radius=4,
+            padding=16,
+            content=ft.Column(
+                spacing=12,
+                controls=[
+                    ft.Row(
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Icon(ft.Icons.TUNE, size=16, color=c["green"]),
+                            ft.Text("Duration", size=13, weight=ft.FontWeight.W_600, color=c["text"]),
+                        ],
+                    ),
+                    ft.Row(controls=[timeout_slider]),
+                    ft.Row(
+                        controls=[
+                            ft.Text("1min", size=11, color=c["gray"]),
+                            ft.Container(expand=True),
+                            ft.Text("30mins", size=11, color=c["gray"]),
+                        ],
+                    ),
+                ],
+            ),
+        )
+
         return ft.Container(
-            bgcolor=c["card"], border_radius=10, padding=16, expand=True,
+            bgcolor=c["card"], border_radius=4, padding=18, expand=True,
             content=ft.Column(
                 expand=True,
                 spacing=10,
@@ -1294,12 +1459,8 @@ async def main(page: ft.Page):
                         controls=[
                             ft.Column(
                                 width=PANEL_WIDTH,
-                                spacing=16,
-                                controls=[
-                                    ft.Text("Screen timeout", size=22, weight=ft.FontWeight.BOLD),
-                                    timeout_current,
-                                    timeout_row,
-                                ],
+                                spacing=14,
+                                controls=[header, status_card, presets_card],
                             ),
                         ],
                     ),
@@ -1308,30 +1469,76 @@ async def main(page: ft.Page):
         )
 
     def build_animations_card():
-        controls = [
-            ft.Text("Animation scales", size=22, weight=ft.FontWeight.BOLD),
-            ft.Text(
-                "0.0x turns animations off, lower values speed them up, and higher values slow them down.",
-                size=12,
-                color=c["gray"],
-            ),
-            ft.Column(
-                spacing=0,
+        animation_text.size = 13
+        animation_text.weight = ft.FontWeight.BOLD
+        animation_text.color = c["amber"]
+
+        animation_reset_btn.width = None
+        animation_reset_btn.expand = True
+        animation_reset_btn.height = 44
+        animation_reset_btn.icon = ft.Icons.RESTORE
+        animation_reset_btn.style = ft.ButtonStyle(
+            bgcolor=c["chip"],
+            color=c["text"],
+            side=ft.BorderSide(1, c["chip_high"]),
+            shape=ft.RoundedRectangleBorder(radius=4),
+        )
+
+        header = ft.Row(
+            spacing=12,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                m3_icon_badge(ft.Icons.ANIMATION, tint=c["amber"], bg=c["accent_bg"]),
+                ft.Column(
+                    spacing=2,
+                    expand=True,
+                    controls=[
+                        ft.Text("Animation scales", size=22, weight=ft.FontWeight.BOLD, color=c["text"]),
+                        ft.Text("Speed up or slow down animations", size=12, color=c["gray"]),
+                    ],
+                ),
+            ],
+        )
+
+        slider_card_box = ft.Container(
+            bgcolor=c["chip"],
+            border_radius=4,
+            padding=16,
+            content=ft.Column(
+                spacing=12,
                 controls=[
                     ft.Row(
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         controls=[
-                            ft.Container(ft.Text("Animation scale", weight=ft.FontWeight.BOLD), expand=True),
-                            animation_text,
-                        ]
+                            ft.Icon(ft.Icons.SPEED, size=16, color=c["amber"]),
+                            ft.Text("Animation scale", size=13, weight=ft.FontWeight.W_600, color=c["text"]),
+                            ft.Container(expand=True),
+                            ft.Container(
+                                bgcolor=c["card"],
+                                border_radius=4,
+                                padding=ft.Padding.symmetric(horizontal=10, vertical=3),
+                                content=animation_text,
+                            ),
+                        ],
                     ),
                     ft.Row(controls=[animation_slider]),
+                    ft.Text(
+                        "0.0x turns animations off, lower values speed them up, and higher values slow them down.",
+                        size=12,
+                        color=c["gray"],
+                    ),
                 ],
             ),
-            ft.Row([animation_reset_btn]),
-        ]
+        )
+
+        actions = ft.Row(
+            spacing=10,
+            controls=[animation_reset_btn],
+        )
 
         return ft.Container(
-            bgcolor=c["card"], border_radius=10, padding=16, expand=True,
+            bgcolor=c["card"], border_radius=4, padding=18, expand=True,
             content=ft.Column(
                 expand=True,
                 spacing=10,
@@ -1345,33 +1552,86 @@ async def main(page: ft.Page):
                         expand=True,
                         alignment=ft.MainAxisAlignment.CENTER,
                         horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                        controls=[ft.Column(width=PANEL_WIDTH, spacing=16, controls=controls)],
+                        controls=[
+                            ft.Column(
+                                width=PANEL_WIDTH,
+                                spacing=14,
+                                controls=[header, slider_card_box, actions],
+                            ),
+                        ],
                     ),
                 ],
             ),
         )
 
     def build_logs_card():
+        log_toggle_btn.height = 42
+        log_toggle_btn.style = ft.ButtonStyle(
+            bgcolor=c["selected"],
+            color=c["blue"],
+            shape=ft.RoundedRectangleBorder(radius=4),
+        )
+
+        log_clear_btn.height = 42
+        log_clear_btn.style = ft.ButtonStyle(
+            bgcolor=c["chip"],
+            color=c["text"],
+            side=ft.BorderSide(1, c["chip_high"]),
+            shape=ft.RoundedRectangleBorder(radius=4),
+        )
+
+        dd_border = ft.OutlineInputBorder(border_radius=ft.BorderRadius.all(4))
+        log_buffer_dd.bgcolor = c["chip"]
+        log_buffer_dd.border = dd_border
+        log_level_dd.bgcolor = c["chip"]
+        log_level_dd.border = dd_border
+        log_search_field.bgcolor = c["chip"]
+        log_search_field.border = dd_border
+
+        header = ft.Row(
+            spacing=12,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                m3_icon_badge(ft.Icons.ARTICLE_OUTLINED, tint=c["blue"], bg=c["accent_bg"]),
+                ft.Column(
+                    spacing=2,
+                    expand=True,
+                    controls=[
+                        ft.Text("Log viewer", size=22, weight=ft.FontWeight.BOLD, color=c["text"]),
+                        ft.Text("Stream device and event logs", size=12, color=c["gray"]),
+                    ],
+                ),
+            ],
+        )
+
+        toolbar = ft.Container(
+            bgcolor=c["chip"],
+            border_radius=4,
+            padding=10,
+            content=ft.Row(
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[log_toggle_btn, log_buffer_dd, log_level_dd, log_search_field, log_clear_btn],
+            ),
+        )
+
         return ft.Container(
-            bgcolor=c["card"], border_radius=10, padding=16, expand=True,
+            bgcolor=c["card"], border_radius=4, padding=18, expand=True,
             content=ft.Column(
                 expand=True,
-                spacing=10,
+                spacing=12,
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                 controls=[
                     ft.Row(
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         controls=[back_btn, ft.Container(connected_label, expand=True), about_btn, settings_btn, disconnect_btn],
                     ),
-                    ft.Row(
-                        spacing=8,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        controls=[log_toggle_btn, log_buffer_dd, log_level_dd, log_search_field, log_clear_btn],
-                    ),
+                    header,
+                    toolbar,
                     ft.Container(
                         bgcolor=c["chip"],
-                        border_radius=12,
-                        padding=10,
+                        border_radius=4,
+                        padding=12,
                         expand=True,
                         content=log_list,
                     ),
@@ -1379,20 +1639,275 @@ async def main(page: ft.Page):
             ),
         )
 
+    def sync_shell_output():
+        shell_output.controls = [
+            ft.Text(line, font_family="Consolas", size=11, color=c["text"], selectable=True)
+            for line in state["shell_lines"]
+        ]
+
+    def build_shell_card():
+        sync_shell_output()
+        shell_input.border = ft.OutlineInputBorder(border_radius=ft.BorderRadius.all(4))
+        shell_input.bgcolor = c["chip"]
+        shell_run_btn.style = m3_button_style(radius=4)
+        shell_clear_btn.style = m3_button_style(radius=4)
+
+        header = ft.Row(
+            spacing=12,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                m3_icon_badge(ft.Icons.TERMINAL, tint=c["blue"], bg=c["accent_bg"]),
+                ft.Column(
+                    spacing=2,
+                    expand=True,
+                    controls=[
+                        ft.Text("Shell", size=22, weight=ft.FontWeight.BOLD, color=c["text"]),
+                        ft.Text("Run ADB shell commands", size=12, color=c["gray"]),
+                    ],
+                ),
+            ],
+        )
+
+        toolbar = ft.Container(
+            bgcolor=c["chip"],
+            border_radius=4,
+            padding=10,
+            content=ft.Row(
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[shell_input, shell_run_btn, shell_clear_btn],
+            ),
+        )
+
+        return ft.Container(
+            bgcolor=c["card"], border_radius=4, padding=18, expand=True,
+            content=ft.Column(
+                expand=True,
+                spacing=12,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                controls=[
+                    ft.Row(
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[back_btn, ft.Container(connected_label, expand=True), about_btn, settings_btn, disconnect_btn],
+                    ),
+                    header,
+                    toolbar,
+                    ft.Container(
+                        bgcolor=c["chip"],
+                        border_radius=4,
+                        padding=12,
+                        expand=True,
+                        content=shell_output,
+                    ),
+                ],
+            ),
+        )
+
+    async def on_open_shell(e):
+        state["screen"] = "shell"
+        render_screen()
+
+    async def on_run_shell(e):
+        device = state["device"]
+        cmd = (shell_input.value or "").strip()
+        if not device or not cmd:
+            return
+        shell_run_btn.disabled = True
+        set_status("Running shell command...")
+        page.update()
+        out, err = await run(lambda: run_shell_command(device, cmd))
+        shell_run_btn.disabled = False
+        set_status("")
+        state["shell_lines"].append(f"$ {cmd}")
+        if err:
+            state["shell_lines"].append(f"[error] {err}")
+        elif out:
+            state["shell_lines"].extend(out.splitlines())
+        state["shell_lines"] = state["shell_lines"][-1500:]
+        sync_shell_output()
+        page.update()
+
+    def on_clear_shell(e):
+        state["shell_lines"].clear()
+        sync_shell_output()
+        page.update()
+
+    def welcome_requirement_row(text):
+        return ft.Row(
+            spacing=10,
+            vertical_alignment=ft.CrossAxisAlignment.START,
+            controls=[
+                ft.Icon(ft.Icons.CHECK_CIRCLE_OUTLINE, size=18, color=c["green"]),
+                ft.Text(text, size=13, color=c["text"], expand=True),
+            ],
+        )
+
+    def build_welcome_card():
+        step = state["welcome_step"]
+        render_theme_buttons()
+
+        if step == 0:
+            body = ft.Column(
+                tight=True,
+                spacing=12,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Image(src="adbtool.png", width=64, height=64, fit=ft.BoxFit.CONTAIN),
+                    ft.Text("Welcome to ADB Tool", size=24, weight=ft.FontWeight.BOLD),
+                    ft.Text(
+                        "Inspect telemetry, manage packages, adjust display and system settings, "
+                        "and control your Android device over USB or Wi-Fi.",
+                        size=13,
+                        color=c["gray"],
+                        text_align=ft.TextAlign.CENTER,
+                    ),
+                ],
+            )
+            nav = ft.Row(
+                alignment=ft.MainAxisAlignment.END,
+                controls=[
+                    ft.FilledButton("Next", style=m3_button_style(), on_click=on_welcome_next)
+                ],
+            )
+        elif step == 1:
+            render_theme_buttons()
+            body = ft.Column(
+                tight=True,
+                spacing=14,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Text("Choose your theme", size=22, weight=ft.FontWeight.BOLD, color=c["text"]),
+                    ft.Text(
+                        "Pick Auto to match your system, or choose Light or Dark.",
+                        size=13,
+                        color=c["gray"],
+                        text_align=ft.TextAlign.CENTER,
+                    ),
+                    ft.Row(alignment=ft.MainAxisAlignment.CENTER, spacing=6, controls=theme_row.controls),
+                ],
+            )
+            nav = ft.Row(
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                controls=[
+                    ft.OutlinedButton("Back", style=m3_button_style(), on_click=on_welcome_back),
+                    ft.FilledButton("Next", style=m3_button_style(), on_click=on_welcome_next),
+                ],
+            )
+        elif step == 2:
+            reqs = [
+                "Windows 10 / 11",
+                "Android phone",
+                "Developer options enabled",
+                "USB debugging or Wireless debugging enabled",
+                "Wired USB connector / cable (for USB debugging)",
+                "Internet connection (for Wireless debugging; both devices must be on the same network)",
+            ]
+            body = ft.Column(
+                tight=True,
+                spacing=10,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                controls=[
+                    ft.Text("Requirements", size=22, weight=ft.FontWeight.BOLD, text_align=ft.TextAlign.CENTER),
+                    ft.Container(
+                        bgcolor=c["chip"],
+                        border_radius=4,
+                        padding=16,
+                        content=ft.Column(
+                            tight=True,
+                            spacing=10,
+                            controls=[welcome_requirement_row(item) for item in reqs],
+                        ),
+                    ),
+                ],
+            )
+            nav = ft.Row(
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                controls=[
+                    ft.OutlinedButton("Back", style=m3_button_style(), on_click=on_welcome_back),
+                    ft.FilledButton("Next", style=m3_button_style(), on_click=on_welcome_next),
+                ],
+            )
+        else:
+            body = ft.Column(
+                tight=True,
+                spacing=12,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Icon(ft.Icons.VERIFIED_USER, size=56, color=c["green"]),
+                    ft.Text("You're ready to use ADB Tool", size=24, weight=ft.FontWeight.BOLD),
+                    ft.Text(
+                        "Goodluck! Connect your device on the next screen to get started.",
+                        size=13,
+                        color=c["gray"],
+                        text_align=ft.TextAlign.CENTER,
+                    ),
+                ],
+            )
+            nav = ft.Row(
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                controls=[
+                    ft.OutlinedButton("Back", style=m3_button_style(), on_click=on_welcome_back),
+                    ft.FilledButton("Next", style=m3_button_style(), on_click=on_welcome_finish),
+                ],
+            )
+
+        dots = ft.Row(
+            alignment=ft.MainAxisAlignment.CENTER,
+            spacing=8,
+            controls=[
+                ft.Container(
+                    width=24 if i == step else 8,
+                    height=8,
+                    border_radius=999,
+                    bgcolor=c["blue"] if i == step else c["chip_high"],
+                )
+                for i in range(4)
+            ],
+        )
+
+        return ft.Container(
+            bgcolor=c["card"],
+            border_radius=24,
+            padding=24,
+            expand=True,
+            content=ft.Column(
+                expand=True,
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Container(),
+                    ft.Container(width=PANEL_WIDTH, content=body),
+                    ft.Column(
+                        tight=True,
+                        spacing=14,
+                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                        controls=[dots, nav],
+                    ),
+                ],
+            ),
+        )
+
+    async def on_open_device_info(e):
+        state["screen"] = "device_info"
+        render_screen()
+        await load_info()
+
     def render_screen():
         builders = {
+            "welcome": build_welcome_card,
             "connect": build_connect_card,
             "dashboard": build_dashboard_card,
-            "tools": build_tools_card,
+            "device_info": build_device_info_card,
             "control": build_control_card,
             "animations": build_animations_card,
             "apps": build_apps_card,
             "display": build_display_card,
             "logs": build_logs_card,
+            "shell": build_shell_card,
             "timeout": build_timeout_card,
         }
         page.clean()
-        page.add(builders[state["screen"]](), status)
+        page.add(builders[state["screen"]](), status_bar)
 
     def show_connect_screen():
         state["screen"] = "connect"
@@ -1400,10 +1915,6 @@ async def main(page: ft.Page):
 
     def show_dashboard_screen():
         state["screen"] = "dashboard"
-        render_screen()
-
-    def show_tools_screen():
-        state["screen"] = "tools"
         render_screen()
 
     def show_control_screen():
@@ -1429,72 +1940,239 @@ async def main(page: ft.Page):
 
     def render_theme_buttons():
         theme_row.controls = [
-            (ft.FilledButton if value == settings["theme"] else ft.OutlinedButton)(
-                label, data=value, on_click=on_theme
+            (
+                ft.FilledButton(
+                    label,
+                    data=value,
+                    style=m3_button_style(
+                        color=c["card"],
+                        bgcolor=c["blue"],
+                        radius=999,
+                    ),
+                    on_click=on_theme,
+                )
+                if value == settings["theme"]
+                else ft.OutlinedButton(
+                    label,
+                    data=value,
+                    style=m3_button_style(
+                        color=c["text"],
+                        side=ft.BorderSide(1, c["gray"]),
+                        radius=999,
+                    ),
+                    on_click=on_theme,
+                )
             )
             for value, label in THEME_LABELS.items()
         ]
 
-    def on_theme(e):
-        settings["theme"] = e.control.data
-        saved = save_settings(settings)
-        apply_theme()
-        render_screen()
-        render_theme_buttons()
-        page.update()
-        if not saved:
-            set_status("Couldn't save your settings.", "red")
+    def close_settings_dialog(e=None):
+        state["settings_open"] = False
+        page.pop_dialog()
 
-    def on_brightness_change(e):
-        if settings["theme"] == "auto":
-            apply_theme()
-            render_screen()
-            page.update()
-
-    def open_about(e):
-        page.show_dialog(
-            ft.AlertDialog(
-                content=ft.Container(
-                    width=320,
-                    padding=ft.Padding.symmetric(vertical=8),
-                    content=ft.Column(
-                        tight=True,
-                        spacing=8,
-                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                        controls=[
-                            ft.Image(src="adbtool.png", width=56, height=56, fit=ft.BoxFit.CONTAIN),
-                            ft.Text("ADB Tool", size=20, weight=ft.FontWeight.BOLD),
-                            ft.Text(
-                                "Manage Android devices over USB or Wi-Fi.",
-                                size=12,
-                                color=c["gray"],
-                                text_align=ft.TextAlign.CENTER,
-                            ),
-                            ft.Container(height=6),
-                            ft.Text("Developed by: Byry", size=13, weight=ft.FontWeight.W_600),
-                            ft.Text(f"Version: {APP_VERSION}", size=13, color=c["gray"]),
-                        ],
+    def build_theme_buttons():
+        return [
+            (
+                ft.FilledButton(
+                    label,
+                    data=value,
+                    style=m3_button_style(
+                        color=c["card"],
+                        bgcolor=c["blue"],
+                        radius=999,
                     ),
-                ),
-                actions=[ft.TextButton("Close", on_click=lambda e: page.pop_dialog())],
-                actions_alignment=ft.MainAxisAlignment.CENTER,
+                    on_click=on_theme,
+                )
+                if value == settings["theme"]
+                else ft.OutlinedButton(
+                    label,
+                    data=value,
+                    style=m3_button_style(
+                        color=c["text"],
+                        side=ft.BorderSide(1, c["gray"]),
+                        radius=999,
+                    ),
+                    on_click=on_theme,
+                )
             )
-        )
+            for value, label in THEME_LABELS.items()
+        ]
 
     def open_settings(e):
-        render_theme_buttons()
+        state["settings_open"] = True
         page.show_dialog(
             ft.AlertDialog(
-                title=ft.Text("Settings"),
+                modal=True,
+                bgcolor=c["card"],
+                shape=ft.RoundedRectangleBorder(radius=24),
+                title=ft.Text("Settings", color=c["text"]),
                 content=ft.Container(
                     width=380,
                     content=ft.Column(
                         tight=True,
                         spacing=10,
-                        controls=[ft.Text("Theme", weight=ft.FontWeight.BOLD), theme_row],
+                        controls=[
+                            ft.Text("Theme", weight=ft.FontWeight.BOLD, color=c["text"]),
+                            ft.Row(spacing=6, controls=build_theme_buttons()),
+                        ],
                     ),
                 ),
-                actions=[ft.TextButton("Close", on_click=lambda e: page.pop_dialog())],
+                actions=[
+                    ft.TextButton(
+                        "Close",
+                        style=m3_button_style(color=c["blue"]),
+                        on_click=close_settings_dialog,
+                    )
+                ],
+                on_dismiss=lambda e: state.update({"settings_open": False}),
+            )
+        )
+
+    async def on_theme(e):
+        selected = e.control.data
+        if selected == settings["theme"]:
+            return
+
+        settings["theme"] = selected
+        saved = save_settings(settings)
+        was_open = bool(state.get("settings_open"))
+
+        apply_theme()
+        if was_open:
+            state["settings_open"] = False
+            page.pop_dialog()
+            page.update()
+            await asyncio.sleep(0.05)
+
+        render_screen()
+        page.update()
+
+        if not saved:
+            set_status("Couldn't save your settings.", "red")
+        if state["device"] and state["screen"] == "dashboard":
+            await load_info()
+
+    def on_welcome_next(e):
+        state["welcome_step"] = min(3, state["welcome_step"] + 1)
+        render_screen()
+
+    def on_welcome_back(e):
+        state["welcome_step"] = max(0, state["welcome_step"] - 1)
+        render_screen()
+
+    async def on_welcome_finish(e):
+        settings["welcome"] = False
+        saved = save_settings(settings)
+        show_connect_screen()
+        if not saved:
+            set_status("Couldn't save your settings.", "red")
+        if state["mode"] == "wired":
+            await refresh_usb()
+
+    def get_adb_version():
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(
+                [ADB_PATH, "version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                creationflags=creationflags,
+            )
+            text = (proc.stdout or proc.stderr or "").strip()
+            for line in text.splitlines():
+                if "version" in line.lower():
+                    parts = line.split()
+                    if "version" in parts:
+                        idx = parts.index("version")
+                        if idx + 1 < len(parts):
+                            return parts[idx + 1]
+                    return line.strip()
+            return "Unavailable"
+        except Exception:
+            return "Unavailable"
+
+    def about_meta_row(label, value):
+        return ft.Row(
+            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+            controls=[
+                ft.Text(label, size=12, color=c["gray"]),
+                ft.Text(value, size=12, weight=ft.FontWeight.W_600, color=c["text"], selectable=True),
+            ],
+        )
+
+    def get_os_label():
+        if sys.platform.startswith("win"):
+            try:
+                build = sys.getwindowsversion().build
+                return "Windows 11" if build >= 22000 else "Windows 10"
+            except AttributeError:
+                return "Windows"
+        return sys.platform
+
+    def open_about(e):
+        adb_version = get_adb_version()
+        os_label = get_os_label()
+        python_version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+        page.show_dialog(
+            ft.AlertDialog(
+                bgcolor=c["card"],
+                shape=ft.RoundedRectangleBorder(radius=24),
+                content=ft.Container(
+                    width=340,
+                    padding=ft.Padding.symmetric(vertical=6),
+                    content=ft.Column(
+                        tight=True,
+                        spacing=10,
+                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Image(src="adbtool.png", width=64, height=64, fit=ft.BoxFit.CONTAIN),
+                            ft.Column(
+                                tight=True,
+                                spacing=2,
+                                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                                controls=[
+                                    ft.Text("ADB Tool", size=22, weight=ft.FontWeight.BOLD, color=c["text"]),
+                                    ft.Text(
+                                        "Manage Android devices over USB or Wi-Fi.",
+                                        size=12,
+                                        color=c["gray"],
+                                        text_align=ft.TextAlign.CENTER,
+                                    ),
+                                ],
+                            ),
+                            ft.Container(
+                                bgcolor=c["chip"],
+                                border_radius=16,
+                                padding=ft.Padding.symmetric(horizontal=14, vertical=12),
+                                width=340,
+                                content=ft.Column(
+                                    tight=True,
+                                    spacing=8,
+                                    controls=[
+                                        about_meta_row("Developed by", "Byry"),
+                                        ft.Divider(height=1, color=c["chip_high"]),
+                                        about_meta_row("App version", APP_VERSION),
+                                        ft.Divider(height=1, color=c["chip_high"]),
+                                        about_meta_row("Python version", python_version),
+                                        ft.Divider(height=1, color=c["chip_high"]),
+                                        about_meta_row("ADB version", adb_version),
+                                        ft.Divider(height=1, color=c["chip_high"]),
+                                        about_meta_row("Platform", os_label),
+                                    ],
+                                ),
+                            ),
+                        ],
+                    ),
+                ),
+                actions=[
+                    ft.FilledButton(
+                        "Close",
+                        style=m3_button_style(),
+                        on_click=lambda e: page.pop_dialog(),
+                    )
+                ],
+                actions_alignment=ft.MainAxisAlignment.CENTER,
             )
         )
 
@@ -1524,15 +2202,34 @@ async def main(page: ft.Page):
         page.update()
         await load_packages()
 
+    async def load_hero_info():
+        device = state["device"]
+        if not device:
+            return
+        result, _ = await run(lambda: get_device_info(device, summary_only=True))
+        if state["device"] != device or not result:
+            return
+        if state["info"] is None:
+            state["info"] = result
+        else:
+            for key in ("name", "model_name", "brand", "model", "android"):
+                if result.get(key):
+                    state["info"][key] = result[key]
+        if state["screen"] == "dashboard":
+            fill_dashboard()
+            page.update()
+
     async def enter_dashboard():
         state["packages"] = []
         state["info"] = None
+        state["controls"] = None
         list_view.controls = []
         count_number.value = "0"
         connected_label.value = "●  Connected via USB" if state["via"] == "wired" else "●  Connected via Wi-Fi"
         show_dashboard_screen()
         start_watcher()
-        await load_info()
+        asyncio.create_task(load_hero_info())
+        asyncio.create_task(load_info())
 
     async def load_info():
         device = state["device"]
@@ -1552,6 +2249,8 @@ async def main(page: ft.Page):
         if state["screen"] == "dashboard":
             fill_dashboard()
             page.update()
+        elif state["screen"] == "device_info":
+            render_screen()
 
     def start_watcher():
         if state["watcher"] is not None:
@@ -1588,9 +2287,21 @@ async def main(page: ft.Page):
         if state["mode"] == "wired":
             await refresh_usb()
 
+    def on_app_search_change(e):
+        app_search_clear_btn.visible = bool(app_search_field.value)
+        app_search_clear_btn.update()
+        render_packages()
+
+    def on_clear_app_search(e):
+        app_search_field.value = ""
+        app_search_clear_btn.visible = False
+        app_search_clear_btn.update()
+        render_packages()
+
     async def on_open_apps(e):
         state["selection"] = set()
-        update_action_bar()
+        app_search_field.value = ""
+        app_search_clear_btn.visible = False
         show_apps_screen()
         await load_packages()
 
@@ -1611,105 +2322,22 @@ async def main(page: ft.Page):
         page.show_dialog(
             ft.AlertDialog(
                 modal=True,
+                bgcolor=c["card"],
+                shape=ft.RoundedRectangleBorder(radius=24),
                 title=ft.Text(title),
                 content=ft.Container(width=380, content=ft.Text(message)),
                 actions=[
-                    ft.TextButton("Cancel", on_click=answer(False)),
-                    ft.FilledButton("Continue", bgcolor=c["red"], on_click=answer(True)),
+                    ft.TextButton("Cancel", style=m3_button_style(), on_click=answer(False)),
+                    ft.FilledButton(
+                        "Continue",
+                        bgcolor=c["red"],
+                        style=m3_button_style(bgcolor=c["red"]),
+                        on_click=answer(True),
+                    ),
                 ],
             )
         )
         return await decision
-
-    def apps_text(count):
-        return f"{count} app" if count == 1 else f"{count} apps"
-
-    async def apply_to_selection(title, action):
-        device = state["device"]
-        packages = sorted(state["selection"])
-        outcomes = []
-
-        for index, package in enumerate(packages, start=1):
-            set_status(f"{title} ({index} of {len(packages)})...")
-            result, error = await run(lambda: action(device, package))
-            ok, output = result if result is not None else (False, error or "")
-            outcomes.append((package, ok, output))
-
-        set_status("")
-        return outcomes
-
-    async def run_app_action(title, action, confirm=None, refresh=False, protect=False):
-        if not state["device"] or not state["selection"]:
-            return
-
-        packages = sorted(state["selection"])
-
-        if protect:
-            blocked = [package for package in packages if package in PROTECTED_PACKAGES]
-            if blocked:
-                show_alert(
-                    "Protected app",
-                    "These apps keep the phone working, so they can't be changed from here.",
-                    detail="\n".join(blocked),
-                )
-                return
-
-        if confirm and not await confirm_dialog(title, confirm.format(count=apps_text(len(packages)))):
-            return
-
-        outcomes = await apply_to_selection(title, action)
-        failed = [(package, output) for package, ok, output in outcomes if not ok]
-
-        if failed:
-            show_alert(
-                f"{title} failed for {apps_text(len(failed))}",
-                "The phone refused some of the changes.",
-                detail="\n".join(f"{package}: {output or 'no details'}" for package, output in failed[:5]),
-            )
-        else:
-            set_status(f"{title}: done for {apps_text(len(packages))}.", "green")
-
-        if refresh:
-            await load_packages()
-
-    async def on_force_stop(e):
-        await run_app_action("Force stop", force_stop)
-
-    async def on_clear_cache(e):
-        await run_app_action("Clear cache", clear_cache)
-
-    async def on_clear_data(e):
-        await run_app_action(
-            "Clear data",
-            clear_data,
-            confirm="Clear all data for {count}? This deletes their logins, settings and saved files and can't be undone.",
-            protect=True,
-        )
-
-    async def on_disable(e):
-        await run_app_action(
-            "Disable",
-            disable_app,
-            confirm="Disable {count}? You can turn them back on from the Disabled list.",
-            refresh=True,
-            protect=True,
-        )
-
-    async def on_uninstall(e):
-        await run_app_action(
-            "Uninstall (app & data)",
-            uninstall_app,
-            confirm="Uninstall {count} along with their data? User apps are removed completely. Built-in apps are removed for your account only.",
-            refresh=True,
-            protect=True,
-        )
-
-    def on_clear_selection(e):
-        state["selection"] = set()
-        for row in rows.values():
-            row.bgcolor = None
-        update_action_bar()
-        page.update()
 
     async def on_open_display(e):
         state["display"] = None
@@ -1883,14 +2511,11 @@ async def main(page: ft.Page):
 
     def render_timeout_buttons(active_ms):
         timeout_current.value = (
-            f"Current: {format_timeout_minutes(active_ms)}" if active_ms else "Current: Unknown"
+            format_timeout_minutes(active_ms) if active_ms else "Unknown"
         )
-        timeout_row.controls = [
-            (ft.FilledButton if ms == active_ms else ft.OutlinedButton)(
-                label, data=ms, on_click=on_set_timeout
-            )
-            for label, ms in TIMEOUT_PRESETS
-        ]
+        if active_ms:
+            minutes = max(1, min(30, round(active_ms / 60_000)))
+            timeout_slider.value = minutes
 
     async def on_open_timeout(e):
         device = state["device"]
@@ -1904,16 +2529,23 @@ async def main(page: ft.Page):
         render_timeout_buttons(ms)
         page.update()
 
-    async def on_set_timeout(e):
+    def on_timeout_slide(e):
+        minutes = round(timeout_slider.value or 1)
+        timeout_current.value = format_timeout_minutes(minutes * 60_000)
+        timeout_current.update()
+
+    async def on_timeout_set(e):
         device = state["device"]
         if not device:
             return
-        ms = e.control.data
+        minutes = max(1, min(30, round(timeout_slider.value or 1)))
+        ms = minutes * 60_000
         _, error = await run(lambda: set_screen_timeout(device, ms))
         if error:
             show_alert("Couldn't set screen timeout", error)
             return
         render_timeout_buttons(ms)
+        page.update()
         set_status(f"Screen timeout set to {format_timeout_minutes(ms)}.", "green")
 
     async def on_screenshot(e):
@@ -1941,6 +2573,8 @@ async def main(page: ft.Page):
             show_alert("System cleaner failed", error)
         else:
             set_status("Global cache cleared.", "green")
+            await asyncio.sleep(0)
+            page.update()
 
     def stop_logcat():
         state["log_running"] = False
@@ -2053,7 +2687,9 @@ async def main(page: ft.Page):
 
     async def on_back(e):
         stop_logcat()
-        show_tools_screen()
+        show_dashboard_screen()
+        if state["info"] is None and state["device"]:
+            await load_info()
 
     async def on_tab(e):
         if e.control.data == "dashboard":
@@ -2074,6 +2710,7 @@ async def main(page: ft.Page):
         vibration_switch.value = info["vibration_off"]
         rotate_switch.value = info["auto_rotate"]
         stay_awake_switch.value = info["stay_awake"]
+        show_touches_switch.value = info["show_touches"]
 
         for slider, label, key in (
             (brightness_slider, brightness_text, "brightness"),
@@ -2163,25 +2800,8 @@ async def main(page: ft.Page):
     async def on_stay_awake(e):
         await run_toggle(stay_awake_switch, "stay_awake", set_stay_awake, "stay awake")
 
-    async def on_inspect_package(e):
-        device = state["device"]
-        if not device or len(state["selection"]) != 1:
-            return
-        pkg = next(iter(state["selection"]))
-        set_status(f"Inspecting {pkg}...")
-        info, error = await run(lambda: get_package_inspector(device, pkg))
-        set_status("")
-        if error or not info:
-            show_alert("Inspector failed", error or f"Couldn't read details for {pkg}.")
-            return
-        perms = "\n".join(info["permissions"][:60]) or "None listed"
-        detail = (
-            f"Version: {info['version_name']} ({info['version_code']})\n"
-            f"Installed: {info['first_install']}\n"
-            f"Updated: {info['last_update']}\n\n"
-            f"Granted permissions ({len(info['permissions'])}):\n{perms}"
-        )
-        show_alert(info["package"], "Package summary", detail=detail)
+    async def on_show_touches(e):
+        await run_toggle(show_touches_switch, "show_touches", set_show_touches, "show touches")
 
     async def on_media_play_pause(e):
         if state["device"]:
@@ -2202,26 +2822,6 @@ async def main(page: ft.Page):
         if state["device"]:
             await run(lambda: media_mute(state["device"]))
             set_status("Toggled Mute.")
-
-    async def on_expand_notifications(e):
-        device = state["device"]
-        if not device:
-            return
-        out, error = await run(lambda: expand_notifications(device))
-        if error or (out and "Error" in out):
-            show_alert("Couldn't expand shade", error or out)
-        else:
-            set_status("Expanded notifications.")
-
-    async def on_expand_qs(e):
-        device = state["device"]
-        if not device:
-            return
-        out, error = await run(lambda: expand_quick_settings(device))
-        if error or (out and "Error" in out):
-            show_alert("Couldn't expand Quick Settings", error or out)
-        else:
-            set_status("Expanded Quick Settings.")
 
     def on_brightness_slide(e):
         brightness_text.value = f"{round(brightness_slider.value or 0)}%"
@@ -2304,14 +2904,6 @@ async def main(page: ft.Page):
             show_alert("Couldn't wake screen", error)
         else:
             set_status("Woke the screen.")
-
-    async def on_launch_settings(e):
-        device = state["device"]
-        if not device:
-            return
-
-        await run(lambda: launch_phone_settings(device))
-        set_status("Opened Settings on the phone.")
 
     async def on_lock_screen(e):
         device = state["device"]
@@ -2434,7 +3026,9 @@ async def main(page: ft.Page):
         elif "Successfully paired" in result:
             ip = addr.split(":")[0]
             code_entry.value = ""
+            code_clear_btn.visible = False
             connect_entry.value = f"{ip}:"
+            connect_clear_btn.visible = True
             set_status("Paired! Now enter the connect port.", "green")
         else:
             show_alert(
@@ -2521,6 +3115,23 @@ async def main(page: ft.Page):
         elif state["mode"] == "wired":
             await refresh_usb()
 
+    def bind_clear_button(field, clear_btn):
+        def on_change(e):
+            clear_btn.visible = bool(field.value)
+            field.update()
+
+        def on_clear(e):
+            field.value = ""
+            clear_btn.visible = False
+            field.update()
+
+        field.on_change = on_change
+        clear_btn.on_click = on_clear
+
+    bind_clear_button(pair_entry, pair_clear_btn)
+    bind_clear_button(code_entry, code_clear_btn)
+    bind_clear_button(connect_entry, connect_clear_btn)
+
     pair_btn.on_click = on_pair
     connect_btn.on_click = on_connect
     connect_entry.on_submit = on_connect
@@ -2533,6 +3144,23 @@ async def main(page: ft.Page):
     log_toggle_btn.on_click = on_toggle_logcat
     log_search_field.on_change = on_log_search_change
     log_clear_btn.on_click = on_clear_logs
+    app_search_field.on_change = on_app_search_change
+    app_search_clear_btn.on_click = on_clear_app_search
+
+    def on_shell_input_change(e):
+        shell_clear_text_btn.visible = bool(shell_input.value)
+        shell_input.update()
+
+    def on_clear_shell_input(e):
+        shell_input.value = ""
+        shell_clear_text_btn.visible = False
+        shell_input.update()
+
+    shell_input.on_change = on_shell_input_change
+    shell_clear_text_btn.on_click = on_clear_shell_input
+    shell_input.on_submit = on_run_shell
+    shell_run_btn.on_click = on_run_shell
+    shell_clear_btn.on_click = on_clear_shell
     display_apply_btn.on_click = on_display_apply
     display_reset_btn.on_click = on_display_reset
     wifi_switch.on_change = on_wifi
@@ -2542,6 +3170,7 @@ async def main(page: ft.Page):
     vibration_switch.on_change = on_vibration
     rotate_switch.on_change = on_rotate
     stay_awake_switch.on_change = on_stay_awake
+    show_touches_switch.on_change = on_show_touches
     brightness_slider.on_change = on_brightness_slide
     brightness_slider.on_change_end = on_brightness_set
     volume_slider.on_change = on_volume_slide
@@ -2549,14 +3178,15 @@ async def main(page: ft.Page):
     animation_slider.on_change = on_animation_slide
     animation_slider.on_change_end = on_animation_set
     animation_reset_btn.on_click = on_animation_reset
-    page.on_platform_brightness_change = on_brightness_change
+    timeout_slider.on_change = on_timeout_slide
+    timeout_slider.on_change_end = on_timeout_set
     page.window.prevent_close = True
     page.window.on_event = on_window_event
 
     apply_theme()
-    show_connect_screen()
+    render_screen()
     await page.window.center()
-    if state["mode"] == "wired":
+    if state["screen"] != "welcome" and state["mode"] == "wired":
         await refresh_usb()
 
 if __name__ == "__main__":

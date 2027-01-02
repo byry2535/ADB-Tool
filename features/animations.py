@@ -21,9 +21,6 @@ def parse_scale(text):
 def get_animation_scales(device):
     return {name: parse_scale(adb_get_scale(device, key)) for name, key in ANIMATION_KEYS.items()}
 
-def set_animation_scale(device, name, value):
-    return adb_put_scale(device, ANIMATION_KEYS[name], f"{min(10.0, max(0.0, value)):.1f}")
-
 def set_all_animation_scales(device, value):
     clamped = f"{min(10.0, max(0.0, value)):.1f}"
     outputs = [adb_put_scale(device, key, clamped) for key in ANIMATION_KEYS.values()]
